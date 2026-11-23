@@ -77,7 +77,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Script:ToolkitVersion = '2.0.5'
+$Script:ToolkitVersion = '2.0.6'
 $Script:Auto = [bool]$SelfTest
 $Script:LastToolExit = $null
 $Script:OutRoot  = $OutputRoot
@@ -467,7 +467,7 @@ function Invoke-FeatureUpgrade {
     $p = [ordered]@{ Mode = (Get-Culture).TextInfo.ToTitleCase($mode.ToLower()) }
     if ($p.Mode -in 'Check', 'Upgrade') {
         $p.MediaPath = "$(Read-Default 'Windows 11 ISO or setup folder on a share (blank = Installation Assistant download)' '')"
-        $p.EkbPath   = "$(Read-Default 'Enablement package .msu (KB5121794) on a share for 24H2/25H2 machines (blank = Windows Update)' '')"
+        $p.EkbPath   = "$(Read-Default 'Enablement package .msu (KB5121794) on a share for 24H2/25H2 machines (blank = Microsoft download, no share needed)' '')"
     }
     if ($p.Mode -eq 'Upgrade') {
         $p.Reboot = Read-YesNo 'Restart automatically when the upgrade is staged (10-minute warning)?' $false
@@ -22220,7 +22220,7 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
     short "fu" command left on the machine to check on it from N-central's command line.
 
 .DESCRIPTION
-    Prepared by Sigma Data Systems Inc.  Universal - no client or machine specific values.   Version 2.
+    Prepared by Sigma Data Systems Inc.  Universal - no client or machine specific values.   Version 3 (2026-11-23).
 
     How each starting version is upgraded:
       Windows 11 24H2 / 25H2 (26100 / 26200) -> 26H2 enablement package (KB5121794): ~200 KB, ~5 min, ONE restart.
@@ -22234,6 +22234,8 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
 
     Where the update comes from (first one that works):
       Enablement package : -EkbPath (file share or local .msu)  ->  -EkbUrl  ->  Windows Update (searches for KB5121794)
+                           -EkbUrl defaults to Microsoft's own Update Catalog download of KB5121794 (x64, 173 KB), so
+                           24H2 / 25H2 PCs need no file share at all. -NoDefaultEkbUrl uses Windows Update instead.
                            -> if none of those works (Windows Update often doesn't offer it when N-central / GPO holds
                               feature updates back) and -MediaPath is given: the full upgrade from the ISO instead.
       Full upgrade       : -MediaPath (file share: the Windows 11 ISO from microsoft.com/software-download/windows11, or
@@ -22302,7 +22304,9 @@ param(
     [int]$Count = 0,                            # fu log / setuplog: lines; fu watch / reboot: minutes; fu history: entries
     [string]$MediaPath,                         # ISO, or folder with setup.exe (UNC or local) - full upgrades
     [string]$EkbPath,                           # enablement package .msu (UNC or local) - 24H2/25H2 -> 26H2
-    [string]$EkbUrl,                            # direct download URL for the .msu
+    [string]$EkbUrl,                            # direct download URL for the .msu (default below)
+    [string]$DefaultEkbUrl = 'https://catalog.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/94520a88-858f-4832-a57d-7211f6d84a4e/public/Windows11.0-KB5121794-x64_5e20a3cce48d6611b16bdec42b07167f5456586a.msu',   # Microsoft Update Catalog: KB5121794 x64 - used when no -EkbPath / -EkbUrl is given
+    [switch]$NoDefaultEkbUrl,                   # don't use the default download - Windows Update (or -EkbPath / -EkbUrl) only
     [string]$ResultShare,                       # optional: also write each result to <share>\<computer>.json
     [string]$AssistantUrl = 'https://go.microsoft.com/fwlink/?linkid=2171764',   # Windows 11 Installation Assistant
     [string]$SetupDiagUrl = 'https://go.microsoft.com/fwlink/?linkid=870142',    # Microsoft SetupDiag
@@ -22809,6 +22813,9 @@ if ($Act -eq 'Full') {
 }
 
 # ---------------------------------------------------------------- source
+# The 26H2 package straight from Microsoft's Update Catalog unless told otherwise (x64 only - the link is the x64 .msu)
+$arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+if ($Act -eq 'eKB' -and -not $EkbUrl -and -not $EkbPath -and -not $NoDefaultEkbUrl -and $DefaultEkbUrl -and $EkbKB -eq 'KB5121794' -and $arch -eq 'AMD64') { $EkbUrl = $DefaultEkbUrl }
 function Test-Src([string]$p) { if (-not $p) { return $false }; try { return (Test-Path -LiteralPath $p) } catch { return $false } }
 if ($Act -eq 'eKB') {
     $src = if (Test-Src $EkbPath) { "file $EkbPath" } elseif ($EkbPath) { $why += "EkbPath not reachable as SYSTEM: $EkbPath"; $null } else { $null }
@@ -26729,8 +26736,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAMfyN3fGXdkV4U
-# X/vW/O65zkt4z/lx9TNQwNz13HgnK6CCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCcyUB6o0n/4c2q
+# dp6aTJhJEU86o7WCgsyvrORveycBaKCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -26867,33 +26874,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCDgYxX+VHhhqMDo0jpr8G5uSp04VRCnJt/WOQMnC4eu7TANBgkqhkiG9w0BAQEF
-# AASCAgAD9cQuXMLbZT/mxU8lIwUmunypj0lH81aa49AqjGITyHdvV2tu+3+voWGf
-# wJMrbs4RwDp9np0E2AzP8pvP4EnP5JHF+8RxBiIdiR1o0AQ8/nIxHzHfOYZu5jR5
-# H/vMz1xMMdS+Fk7cRZ/zx4Ep5krx4cI+AuDn6wCsCfkE57xiUf6o0agoMKcHZrXw
-# G0fK7WHiYrZ25tgN0OwEZmgQMKZnUFFH2FRB7763LxepcgC2az+oGmeCg4rfwDh7
-# H8l+IRDNtxdKOmw+9yA6IeXnmPe9BG8XIT86j7eDaooxG0YssWaDAz6D3DCKInNW
-# hlAG0+NrWIzzd2l3WkiRASruK+8Fo+EvMdos5y0K2HQVrNkX4l0ra/FFzM4T/C8x
-# EIJkzIQJevhzqdsOeHu8j4K5CL6PL6KPIGqaXjGdIGTcZjSOTTsxrvR/WQIKOwsK
-# bmUUxy6SEp6EBmON7CA0ud1HL4ir1lGKilzYyG7HaskeAp0TeiOQX0K3ioSjqDIi
-# qYK3BcpGmlXoUzQV4fufCsz5yhf0uMaTvoPRg0f/Hu6c9eaa5WWHLTBZuObuhwP0
-# 1NZK41BsbfZkAlEaRjl/S6uw2T1wrPgf8G8K8LkZyxhezmMGyTnkWciv8FzSUGBf
-# UWNy31CZ3NVzKmYLg6UR7XOG84T50VRHnbIrmKzUZGdM2uD7daGCAyYwggMiBgkq
+# BCD5xRb/HoT4WEq8yvoR7Dtzi7UuURwTtlij5uaW2ofGiDANBgkqhkiG9w0BAQEF
+# AASCAgAXP5BJB+afGUo7d2iCc8RJQq7Ux0QAISoaHgmLb6tlBVajupVklhJNU14U
+# PeJB4k/x3hc/hFr545jpD1JAlpYo3azM6zZnfiqs52YuyiIeB4j111xuX/GUiBKg
+# C3fRCSH34a/kuumJNT6sYMApMVbrmjaTcHpVxQTlft5/EwVFZBrAI6IbQsOmjROV
+# DLdiTzp66jgykxoFzd4yNEeJ/bPHCdgXljaXBoMBVyxBKOZlYtlbiujd4yZ5T3WU
+# nQWljIRDHUcmJw7Dw6xc1Fc6iDGq8LOmQBls/GgWm2pfBl2t+S7lhDZMTx62U4+p
+# avRonEv88ss7tUziWtOnM6y4UkK46q8K07duQJb1OLZtJdaDNy/NC/k4rjqkdxFg
+# Gh0RhgzV7ysjkrN4rUho7tElvdjV7/u8MkY57PKXNMjidbS0mKIlfQaj6RJPbXBg
+# oqc3uKZJylt02q6sv7WBWieLJwK1tIsi2FPHCwRiOFFEomFDmhEhsMG/3kU/FEuN
+# e8JsMEQahW/FvF5j01719FezKpwwJhruNzGwOqggtNChlBEKJGpotQPoWvIQomWr
+# SiazKbJgyMcxaIXdWTC4/O8SL4OP4ls/NtJ+YduzVnWSnjI86GLmeVawl6lTSn6m
+# BoWzvacTLmZbS7f21yeb8OzTYn/jbxLshM9Pbjkm70paBlX5YaGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjExMTkxNTE3MjJaMC8GCSqGSIb3DQEJBDEiBCD4fOPo
-# 0UL1dffq92WB6cMRMhfjLn4zJn9TYN/ex0qXujANBgkqhkiG9w0BAQEFAASCAgBa
-# fcykl4lh/oCd+xxDMptHtJ/T3WO3HbJfmusFr15RsDdKJg+jFv09xh97z9qI1pPn
-# zw0uAO+Eomqqf8folQwiF6Rd4xUma8iN0iLI5J4WzKK1ms1mpzlctP8cURRQ2vdA
-# /PYlDB7Abw2hCXVaemq4EAaI6eY4X5fcmwxEAL+KMAPybvArdSBC4Rwk/iNQOwSU
-# geceJe0Jm07hX1s7YTfpi1XTh9ky2+n73Htc56nUWJRMuA27rn1jE31EU0BU7EHX
-# 5ViH3CLXFB9jvNvcu+o+N+nBC1Xe6v7mROo3IU3Apc6wK62mU5Ryfm/gWTkrjr2w
-# 6/Y9C6y0EH0UkQyMRoVCRBpaz/Q4pWrxX47zEE3H4uOMsIt4jFIAGBCm0UzBJL3W
-# NhNCbX5fWiA1h9jvnulGa8wDJdTFKX1Ge//ZlSpIZKEn366yfOJlYJU5GYJQjl9o
-# 9jOFfQjO1hrTOX3Ta4dF+WcnPhG7X5DSk9q5EHHvDLRT6Vb/tyG+z/Tb6IIbr3TM
-# qDmyouL1IZDlN3+1cpStOQlYIXkJtum39TXFs6/FUMTMezXxvLZXbNDK5/UfyyMY
-# V0AMmrnb2eLGXfMyyk6oh/lbVYzQaYZxNbW8S5fUN6HhPdT9mZxcbxyj7C0S+x+5
-# P2AiWOy8vNIXSjYFco4sbiBXp5qxWafeHFkyO/zTGw==
+# CSqGSIb3DQEJBTEPFw0yNjExMjMxNzMyMTFaMC8GCSqGSIb3DQEJBDEiBCBnOYDF
+# ru6heNhJiuIpfxfbzDgqIsL+4zBAo0EZF4br3zANBgkqhkiG9w0BAQEFAASCAgAH
+# nAs/ehR9KM+MeydOCUxW947mg6AuCFdBGbNi3BkRDJz7oZ9cwqtcm6Lp4OW4hw8a
+# 4V8+fKYDzGrw4IXhI6dgCzLfaJcZSDAPGbiYmvlNQBEP9HgNgRSxGebHKhM3hKN/
+# zPC0y8Ey/FliuMhMyan3tlWA75fe99IrTmdzICWxOyUzVbXm0JLEIWIZsCKt2V2p
+# Eiox7OBTCYqfVnApgn/cVEH5mokLCt4I1VcVb3dbKTny9QFDV1RubRRYqbZGSitj
+# GnMypZ3M3z/poi1eyIMwvdITo6kwSkRsjdT0gEzrb2uORE/78ESszl6e3beqEdNq
+# 60HDt0YnN1p8Ssh2EIaGBxlch6TGqSQQZYGbqdU6Gymhc+FNwpZ72tnfqzbnvFu9
+# c5GJkd1ARv49d8nvnfQ/eOwLiAx4/07rqV3fuCfkHu77SSVac5/iSkld6QwWvg5/
+# Cnpd7R8ZaV2FGpkXWz1321ZcaH/eu/kIkqQuj0IyZfyfKK1E2Z6D24n/4CHBXmGH
+# tGGRmmmFganS/N56vv5qJ2GkFYePQxZG4x33LL+AiJ0K1E26ZO3jas1v0+Pw8ank
+# 6c1ewdQRaOFtwKSrWMDtReQ3CINwh+RQTT/DBfHQH8wqxNQjQB9WOxj1+FtAYMD7
+# kv9/zqxVfRAK2slQdiG5T6FJEdLxRgu+Phs6SetwNw==
 # SIG # End signature block
