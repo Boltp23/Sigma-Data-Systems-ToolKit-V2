@@ -33,6 +33,9 @@
     report to C:\temp\SelfTest. Add -IncludeSlow and/or -IncludeDownloads for full coverage.
 
 .NOTES
+    v2.0.8 - Stale domain controller check / cleanup (Remove-StaleDomainController): finds DCs that are gone but
+             still listed (no answer + no replication for 30+ days), removes one safely - ntdsutil metadata
+             cleanup, site server object, computer account, SYSVOL members, optional DNS records, FSMO seize.
     v2.0.4 - Hosted web app / API reachability monitor: for vendor-hosted apps whose login/API calls time out
     intermittently. Logs public egress IP (multi-WAN/SD-WAN), every DNS A record, TCP to each IP, HTTP status; CSV + summary.
     Live mode or a SYSTEM scheduled task (e.g. 72 h) that resumes after reboot and removes itself when done.
@@ -77,7 +80,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Script:ToolkitVersion = '2.0.7'
+$Script:ToolkitVersion = '2.0.8'
 $Script:Auto = [bool]$SelfTest
 $Script:LastToolExit = $null
 $Script:OutRoot  = $OutputRoot
@@ -493,6 +496,24 @@ function Invoke-EntraConnectUpgrade {
     }
     if ($p.Mode -eq 'PostCheck') { $p.StartSync = Read-YesNo 'Run a delta sync and show the result?' $true }
     Invoke-Tool 'Update-EntraConnectSync' $p | Out-Null
+}
+
+function Invoke-StaleDcCleanup {
+    Write-Title 'Stale domain controller check / cleanup (metadata cleanup)'
+    Write-Host '  "Replication failing ... oldest success 3000 h ago, error 1722" usually means a DC was removed or rebuilt'
+    Write-Host '  without being demoted. Check (read-only) lists every DC: answers? last replication, machine password age,'
+    Write-Host '  FSMO roles - and rates it OK / FAILING / OFFLINE / STALE. Cleanup removes ONE dead DC (refuses if it still'
+    Write-Host '  answers or holds FSMO roles unless you allow it), backing up the AD objects first. Run on a healthy DC.'
+    $mode = "$(Read-Default 'Mode (Check / Cleanup)' 'Check')"
+    if ($mode -notmatch '^(?i)(check|cleanup)$') { Write-Host '  Pick Check or Cleanup.' -ForegroundColor Yellow; return }
+    if ($mode -match '^(?i)check$') { Invoke-Tool 'Remove-StaleDomainController' ([ordered]@{ Mode = 'Check' }) | Out-Null; return }
+    $n = "$(Read-Default 'Dead DC to remove (name from the Check list)' '')"
+    if (-not $n) { Write-Host '  No DC name entered.' -ForegroundColor Yellow; return }
+    $p = [ordered]@{ Mode = 'Cleanup'; Name = $n }
+    $p.IncludeDns = Read-YesNo 'Also delete its DNS records on this DNS server?' $true
+    $p.SeizeRoles = Read-YesNo 'If it holds FSMO roles, seize them onto THIS DC (only if it will never come back)?' $false
+    if (-not (Confirm-Change "Remove domain controller $n from Active Directory (metadata cleanup).")) { return }
+    Invoke-Tool 'Remove-StaleDomainController' $p | Out-Null
 }
 
 function Invoke-RemoveBlockKB {
@@ -4236,6 +4257,7 @@ $Script:Menu = @(
     @{               Text = 'Export LAPS passwords from AD (legacy + Windows LAPS)';                         Action = { Invoke-LAPSExport } }
     @{ Test='safe'; Text = 'Azure AD / Entra Connect Sync (ADSync) status + self-heal';                     Action = { Invoke-ADSyncStatus } }
     @{               Text = '[!] Entra Connect Sync upgrade (check / backup + launch wizard / post-check)';  Action = { Invoke-EntraConnectUpgrade } }
+    @{ Test='safe'; Text = '[!] Stale domain controller check / cleanup (old DC still listed, repl error 1722)'; Action = { Invoke-StaleDcCleanup } }
     @{ Test='safe'; Text = 'Backup / VSS health (VSS writers, shadow storage, WSB, backup agents)';         Action = { Invoke-BackupVssHealth } }
     @{ Test='safe'; Text = 'Folder permissions (ACL) export';                                               Action = { Invoke-AclExport } }
     @{ Test='safe'; Text = 'SharePoint/OneDrive migration - bad names, long paths, QB/Access/PST blockers'; Action = { Invoke-IllegalNameCheck } }
@@ -26997,6 +27019,329 @@ Say ''
 Say "Installer started. Backup + logs: $dir" 'Green'
 exit 0
 '@
+
+# ======================= Remove-StaleDomainController.ps1 =======================
+$Script:Payloads['Remove-StaleDomainController'] = @'
+<#
+.SYNOPSIS
+    Finds domain controllers that are gone but still listed in Active Directory, and removes one safely
+    (metadata cleanup).
+
+.DESCRIPTION
+    "Replication failing ... oldest success 3000 h ago, error 1722 (RPC server unavailable)" on a DC
+    almost always means a partner DC was removed, rebuilt or died without being demoted. AD keeps trying to
+    replicate with it forever, dcdiag fails, and SYSVOL / DFSR reports errors.
+
+      -Mode Check    (default) Read-only. Every DC in the forest's sites: does it resolve, ping, answer on
+                     LDAP 389 / RPC 135, when it last replicated (as seen by its partners), machine password age,
+                     FSMO roles, global catalog. Each DC is rated OK / FAILING / OFFLINE (recent) / STALE.
+                     Writes dc-check.csv + .json. Changes nothing.
+      -Mode Cleanup  Removes ONE dead DC (-Name): refuses if it still answers (unless -Force), if it holds FSMO
+                     roles (unless -SeizeRoles, which seizes them onto this DC) or if it's this DC. Backs up the
+                     AD objects to JSON first, then:
+                       1. ntdsutil metadata cleanup ("popups off", remove selected server)
+                       2. removes what's left: NTDS Settings, the site's server object, the computer account,
+                          SYSVOL DFSR / FRS member objects
+                       3. -IncludeDns: deletes its DNS records (A, PTR, NS, SRV, the _msdcs GUID CNAME); otherwise
+                          only lists them
+                     Asks you to type the DC name to confirm (-Yes skips that, for RMM).
+
+    Works on any client domain - no client-specific values. Run on a domain controller, as a Domain Admin
+    (Enterprise Admin for -SeizeRoles of schema / naming master).
+
+.PARAMETER Name
+    The dead DC to remove (short name or FQDN). Required for -Mode Cleanup.
+
+.PARAMETER StaleDays
+    A DC that doesn't answer and hasn't replicated for this many days counts as STALE. Default 30.
+
+.PARAMETER IncludeDns
+    Cleanup: also delete the dead DC's DNS records on this DNS server (AD-integrated zones replicate the delete).
+
+.PARAMETER SeizeRoles
+    Cleanup: if the dead DC holds FSMO roles, seize them onto THIS DC first. Never seize from a DC that may
+    come back.
+
+.PARAMETER Force
+    Cleanup: continue even though the DC still answers on the network (only for a rebuilt machine that reuses
+    the name - a live DC should be demoted with Uninstall-ADDSDomainController instead).
+
+.PARAMETER Yes
+    Cleanup: don't ask for the typed confirmation (unattended / RMM).
+
+.EXAMPLE
+    .\Remove-StaleDomainController.ps1                                   # read-only check
+    .\Remove-StaleDomainController.ps1 -Mode Cleanup -Name OLD-DC01      # remove a dead DC (asks to confirm)
+    .\Remove-StaleDomainController.ps1 -Mode Cleanup -Name OLD-DC01 -IncludeDns -SeizeRoles
+
+.NOTES
+    Sigma Data Systems Inc. Exit code: 0 = OK, 1 = warnings / stopped by a safety check, 2 = error.
+    Before -Mode Cleanup, make sure there's a current system state backup of a healthy DC.
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('Check', 'Cleanup')][string]$Mode = 'Check',
+    [string]$Name,
+    [int]$StaleDays = 30,
+    [switch]$IncludeDns,
+    [switch]$SeizeRoles,
+    [switch]$Force,
+    [switch]$Yes,
+    [string]$OutputRoot = 'C:\temp\ADStaleDC'
+)
+
+$ErrorActionPreference = 'Continue'
+$ScriptVersion = '2026.12.3.1'
+$script:Warn = 0; $script:Fail = 0
+
+function Say([string]$t, [string]$c = 'Gray') { Write-Host $t -ForegroundColor $c }
+function Ok([string]$t) { Say "  [ OK ] $t" 'Green' }
+function Info([string]$t) { Say "  [INFO] $t" 'Cyan' }
+function Wrn([string]$t) { $script:Warn++; Say "  [WARN] $t" 'Yellow' }
+function Bad([string]$t) { $script:Fail++; Say "  [FAIL] $t" 'Red' }
+function Done([int]$code) { try { Stop-Transcript | Out-Null } catch { }; exit $code }
+
+function Test-AdDn([string]$Dn) { if (-not $Dn) { return $false }; try { [bool](Get-ADObject -Identity $Dn -ErrorAction Stop) } catch { $false } }
+function Test-Port([string]$HostName, [int]$Port, [int]$TimeoutMs = 1500) {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try { $a = $c.BeginConnect($HostName, $Port, $null, $null); if ($a.AsyncWaitHandle.WaitOne($TimeoutMs) -and $c.Connected) { $c.EndConnect($a); return $true }; return $false }
+    catch { return $false } finally { $c.Close() }
+}
+function Test-Alive([string]$HostName) {
+    $ip = ''; try { $ip = @([System.Net.Dns]::GetHostAddresses($HostName) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.IPAddressToString })[0] } catch { }
+    $ping = $false; if ($ip) { try { $ping = Test-Connection -ComputerName $ip -Count 1 -Quiet -ErrorAction SilentlyContinue } catch { } }
+    $ldap = $false; $rpc = $false; if ($ip) { $ldap = Test-Port $ip 389; $rpc = Test-Port $ip 135 }
+    [pscustomobject]@{ Ip = $ip; Resolves = [bool]$ip; Ping = [bool]$ping; Ldap = $ldap; Rpc = $rpc; Answers = ($ping -or $ldap -or $rpc) }
+}
+
+# ------------------------------------------------------------------ start
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$outDir = Join-Path $OutputRoot $stamp
+try { New-Item -ItemType Directory -Path $outDir -Force | Out-Null } catch { $outDir = Join-Path $env:TEMP "ADStaleDC-$stamp"; New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+try { Start-Transcript -Path (Join-Path $outDir "$Mode.log") -Force | Out-Null } catch { }
+
+Say ''
+Say "Stale domain controller check / cleanup  v$ScriptVersion   ($Mode)   $(Get-Date)" 'White'
+Say ('=' * 78) 'DarkGray'
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { Bad 'Run this from an elevated PowerShell (Run as administrator).'; Done 2 }
+try { Import-Module ActiveDirectory -ErrorAction Stop } catch { Bad "The ActiveDirectory PowerShell module isn't available here ($($_.Exception.Message)). Run it on a domain controller."; Done 2 }
+$os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+$onDc = $os -and $os.ProductType -eq 2
+if (-not $onDc) { if ($Mode -eq 'Cleanup') { Bad 'Cleanup must run on a domain controller (ntdsutil metadata cleanup).'; Done 2 } else { Wrn 'Not running on a domain controller - the check works, but run Cleanup on a DC.' } }
+
+try { $dom = Get-ADDomain -ErrorAction Stop; $for = Get-ADForest -ErrorAction Stop; $root = Get-ADRootDSE -ErrorAction Stop }
+catch { Bad "Can't read the domain: $($_.Exception.Message)"; Done 2 }
+$cfg = $root.configurationNamingContext
+$me = $env:COMPUTERNAME
+Info "Domain $($dom.DNSRoot)  |  forest $($for.Name)  |  running on $me"
+
+# every DC the sites know about: server objects that have an NTDS Settings child
+$fsmo = @{}
+foreach ($p in @(@{ R = 'PDCEmulator'; H = $dom.PDCEmulator }, @{ R = 'RIDMaster'; H = $dom.RIDMaster }, @{ R = 'InfrastructureMaster'; H = $dom.InfrastructureMaster }, @{ R = 'SchemaMaster'; H = $for.SchemaMaster }, @{ R = 'DomainNamingMaster'; H = $for.DomainNamingMaster })) {
+    $n = ("$($p.H)" -split '\.')[0].ToUpper(); if (-not $fsmo[$n]) { $fsmo[$n] = @() }; $fsmo[$n] += $p.R
+}
+function Get-DcList {
+    $L = @()
+    $ntds = @(Get-ADObject -SearchBase "CN=Sites,$cfg" -LDAPFilter '(objectClass=nTDSDSA)' -Properties options, objectGUID -ErrorAction SilentlyContinue)
+    foreach ($n in $ntds) {
+        $srvDn = $n.DistinguishedName -replace '^CN=NTDS Settings,', ''
+        $srv = $null; try { $srv = Get-ADObject -Identity $srvDn -Properties dNSHostName, serverReference -ErrorAction Stop } catch { }
+        if (-not $srv) { continue }
+        $site = ($srvDn -split ',')[2] -replace '^CN=', ''
+        $comp = $null; if ($srv.serverReference) { try { $comp = Get-ADComputer -Identity $srv.serverReference -Properties pwdLastSet, lastLogonTimestamp, OperatingSystem, ProtectedFromAccidentalDeletion -ErrorAction Stop } catch { } }
+        $L += [pscustomobject]@{ Name = "$($srv.Name)".ToUpper(); Fqdn = "$($srv.dNSHostName)"; Site = $site; ServerDn = $srvDn; NtdsDn = $n.DistinguishedName; Guid = "$($n.objectGUID)"; Gc = (([int]"0$($n.options)") -band 1) -eq 1; Computer = $comp }
+    }
+    $L
+}
+$dcs = @(Get-DcList)
+if (-not $dcs.Count) { Bad 'No domain controllers found in Sites and Services.'; Done 2 }
+
+# replication, as each answering DC sees its inbound partners (repadmin /showrepl <dc> /csv)
+function Get-ReplRows($dc) {
+    $raw = & repadmin.exe /showrepl $dc /csv 2>$null
+    if (-not $raw) { return @() }
+    $txt = @($raw | Where-Object { $_ -match '^(showrepl_COLUMNS|showrepl_INFO|showrepl_FAILURE)' }) -replace '^showrepl_\w+,', ''
+    if ($txt.Count -lt 2) { return @() }
+    @($txt | ConvertFrom-Csv)
+}
+
+# ================================================================== CHECK
+if ($Mode -eq 'Check') {
+    Say ''; Say 'Domain controllers' 'White'
+    $alive = @{}; foreach ($d in $dcs) { $h = if ($d.Fqdn) { $d.Fqdn } else { $d.Name }; $alive[$d.Name] = Test-Alive $h }
+    $last = @{}; $fails = @{}; $errs = @{}
+    foreach ($d in $dcs) {
+        if (-not $alive[$d.Name].Answers) { continue }
+        foreach ($r in (Get-ReplRows $d.Name)) {
+            $src = ("$($r.'Source DSA')" -split '\\')[-1].ToUpper(); if (-not $src) { continue }
+            $ls = $null; try { if ("$($r.'Last Success Time')" -and "$($r.'Last Success Time')" -notmatch '^0$|^\(never\)') { $ls = [datetime]"$($r.'Last Success Time')" } } catch { }
+            if ($ls -and (-not $last[$src] -or $ls -gt $last[$src])) { $last[$src] = $ls }
+            if (-not $last.ContainsKey($src)) { $last[$src] = $null }
+            $nf = [int]"0$($r.'Number of Failures')"; if ($nf -gt 0) { $fails[$src] = [int]$fails[$src] + 1; $st = "$($r.'Last Failure Status')"; if ($st -and $st -ne '0') { $errs[$src] = $st } }
+        }
+    }
+    $rows = foreach ($d in $dcs) {
+        $a = $alive[$d.Name]; $ls = $last[$d.Name]; $days = if ($ls) { [int]((Get-Date) - $ls).TotalDays } else { $null }
+        $pw = $null; if ($d.Computer -and $d.Computer.pwdLastSet) { $pw = [int]((Get-Date) - [datetime]::FromFileTime([int64]$d.Computer.pwdLastSet)).TotalDays }
+        $seen = $last.ContainsKey($d.Name)
+        $state = if ($d.Name -eq $me.ToUpper()) { 'OK (this DC)' }
+            elseif (-not $a.Answers -and ((-not $seen) -or $days -eq $null -or $days -ge $StaleDays)) { 'STALE' }
+            elseif (-not $a.Answers) { 'OFFLINE (recent)' }
+            elseif ($fails[$d.Name]) { 'FAILING' } else { 'OK' }
+        [pscustomobject]@{ DC = $d.Name; Site = $d.Site; State = $state; IP = $a.Ip; Ping = $a.Ping; LDAP = $a.Ldap; RPC = $a.Rpc
+            LastReplicated = $(if ($ls) { $ls.ToString('yyyy-MM-dd HH:mm') } elseif ($seen) { 'never' } else { 'no partner reports' }); DaysSince = $days
+            FailingLinks = [int]$fails[$d.Name]; LastError = "$($errs[$d.Name])"; MachinePwdDays = $pw; GC = $d.Gc; FSMO = (@($fsmo[$d.Name]) -join ', '); OS = "$(if ($d.Computer) { $d.Computer.OperatingSystem })" }
+    }
+    $rows | Format-Table DC, Site, State, IP, Ping, LDAP, RPC, LastReplicated, FailingLinks, LastError, MachinePwdDays, GC, FSMO -AutoSize | Out-String -Width 250 | Write-Host
+    $rows | Export-Csv -Path (Join-Path $outDir 'dc-check.csv') -NoTypeInformation -Encoding UTF8
+    $rows | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $outDir 'dc-check.json') -Encoding UTF8
+
+    foreach ($r in $rows) {
+        switch -Wildcard ($r.State) {
+            'STALE' {
+                Wrn "$($r.DC): doesn't answer and hasn't replicated in $(if ($r.DaysSince -ne $null) { "$($r.DaysSince) days" } else { 'a long time / ever' })$(if ($r.MachinePwdDays -gt 60) { "; machine password $($r.MachinePwdDays) days old (a live DC changes it every 30)" })."
+                if ($r.FSMO) { Bad "  $($r.DC) still holds FSMO roles: $($r.FSMO) - Cleanup will need -SeizeRoles." }
+                if ($r.DaysSince -ge 180) { Wrn "  Past the 180-day tombstone lifetime - $($r.DC) must never be brought back online." }
+                Say "    Remove it:  .\Remove-StaleDomainController.ps1 -Mode Cleanup -Name $($r.DC)$(if ($r.FSMO) { ' -SeizeRoles' }) -IncludeDns" 'White'
+            }
+            'OFFLINE*' { Wrn "$($r.DC): not answering right now but replicated $($r.DaysSince) day(s) ago - check whether it's just down before removing anything." }
+            'FAILING' { Wrn "$($r.DC): answers, but $($r.FailingLinks) inbound link(s) failing$(if ($r.LastError) { " (error $($r.LastError))" }) - a DNS, firewall, time or secure-channel problem, not a cleanup case. Run: repadmin /showrepl $($r.DC)" }
+            default { }
+        }
+    }
+    if (-not @($rows | Where-Object { $_.State -match 'STALE|OFFLINE|FAILING' }).Count) { Ok 'Every domain controller answers and replicates.' }
+    Say ''; Info "Saved: $outDir"
+    Done ([int]($script:Fail -gt 0 -or $script:Warn -gt 0))
+}
+
+# ================================================================== CLEANUP
+if (-not $Name) { Bad 'Cleanup needs -Name <the dead DC>. Run -Mode Check first to see which DCs are stale.'; Done 2 }
+$short = ($Name -split '\.')[0].ToUpper()
+if ($short -eq $me.ToUpper()) { Bad "$short is this computer. Run the cleanup from a healthy DC."; Done 2 }
+$t = @($dcs | Where-Object { $_.Name -eq $short })[0]
+$comp0 = Get-ADComputer -Filter "Name -eq '$short'" -Properties ProtectedFromAccidentalDeletion, PrimaryGroupID, pwdLastSet -ErrorAction SilentlyContinue
+if (-not $t -and -not $comp0) { Ok "$short isn't listed as a domain controller or computer any more - nothing to clean up."; Done 0 }
+if (-not $t) { Wrn "$short has no NTDS Settings / site server object (metadata already cleaned) - removing what's left." }
+
+Say ''; Say "Target: $short" 'White'
+$h = if ($t -and $t.Fqdn) { $t.Fqdn } else { "$short.$($dom.DNSRoot)" }
+$a = Test-Alive $h
+Info "Resolves: $($a.Resolves) $($a.Ip)  |  ping: $($a.Ping)  |  LDAP 389: $($a.Ldap)  |  RPC 135: $($a.Rpc)"
+if ($a.Answers) {
+    if (-not $Force) { Bad "$short still answers on the network. A working DC must be demoted (Uninstall-ADDSDomainController / Server Manager), not cleaned up. If it's a rebuilt machine reusing the name, re-run with -Force."; Done 1 }
+    Wrn "$short answers, continuing because of -Force."
+}
+
+# FSMO roles
+$roles = @($fsmo[$short])
+if ($roles.Count) {
+    if (-not $SeizeRoles) { Bad "$short holds FSMO roles: $($roles -join ', '). Re-run with -SeizeRoles to seize them onto $me (only if $short will never come back)."; Done 1 }
+}
+# global catalog left?
+$otherGc = @($dcs | Where-Object { $_.Name -ne $short -and $_.Gc })
+if ($t -and $t.Gc -and -not $otherGc.Count) { Wrn "$short was the only global catalog - make $me a GC (Sites and Services > NTDS Settings > Global Catalog) afterwards." }
+
+# what will go
+$sysvolDfsr = @(); $sysvolFrs = @()
+try { $sysvolDfsr = @(Get-ADObject -SearchBase "CN=Topology,CN=Domain System Volume,CN=DFSR-GlobalSettings,CN=System,$($dom.DistinguishedName)" -LDAPFilter '(objectClass=msDFSR-Member)' -Properties 'msDFSR-ComputerReference' -ErrorAction Stop | Where-Object { $_.Name -eq $short -or ("$($_.'msDFSR-ComputerReference')" -match "^CN=$short,") }) } catch { }
+try { $sysvolFrs = @(Get-ADObject -SearchBase "CN=Domain System Volume (SYSVOL share),CN=File Replication Service,CN=System,$($dom.DistinguishedName)" -LDAPFilter '(objectClass=nTFRSMember)' -ErrorAction Stop | Where-Object { $_.Name -eq $short }) } catch { }
+
+$dnsRecs = @()
+$haveDns = $false; try { Import-Module DnsServer -ErrorAction Stop; $null = Get-DnsServerZone -ErrorAction Stop | Select-Object -First 1; $haveDns = $true } catch { }
+if ($haveDns) {
+    $fq = $h.ToLower().TrimEnd('.'); $ips = @(); if ($a.Ip) { $ips += $a.Ip }
+    foreach ($z in @(Get-DnsServerZone | Where-Object { -not $_.IsAutoCreated -and $_.ZoneType -eq 'Primary' })) {
+        foreach ($r in @(Get-DnsServerResourceRecord -ZoneName $z.ZoneName -ErrorAction SilentlyContinue)) {
+            $d = $r.RecordData; $hit = $false
+            switch ($r.RecordType) {
+                'A' { $hit = ($r.HostName -ieq $short -and $z.ZoneName -ieq $dom.DNSRoot) -or (("$($r.HostName).$($z.ZoneName)").ToLower() -eq $fq) -or ($r.HostName -match '^(@|gc\._msdcs|DomainDnsZones|ForestDnsZones)$' -and $ips -contains "$($d.IPv4Address)") }
+                'AAAA' { $hit = ($r.HostName -ieq $short -and $z.ZoneName -ieq $dom.DNSRoot) }
+                'NS' { $hit = "$($d.NameServer)".ToLower().TrimEnd('.') -eq $fq }
+                'SRV' { $hit = "$($d.DomainName)".ToLower().TrimEnd('.') -eq $fq }
+                'CNAME' { $hit = "$($d.HostNameAlias)".ToLower().TrimEnd('.') -eq $fq -or ($t -and $r.HostName -ieq $t.Guid) }
+                'PTR' { $hit = "$($d.PtrDomainName)".ToLower().TrimEnd('.') -eq $fq }
+            }
+            if ($hit) { $dnsRecs += [pscustomobject]@{ Zone = $z.ZoneName; Name = $r.HostName; Type = "$($r.RecordType)"; Data = "$(switch ($r.RecordType) { 'A' { $d.IPv4Address } 'AAAA' { $d.IPv6Address } 'NS' { $d.NameServer } 'SRV' { "$($d.DomainName):$($d.Port)" } 'CNAME' { $d.HostNameAlias } 'PTR' { $d.PtrDomainName } })"; Rec = $r } }
+        }
+    }
+} else { Info 'No DNS server role / DnsServer module here - DNS records will not be checked (clean them on a DNS server).' }
+
+Say ''; Say 'Will remove' 'White'
+if ($roles.Count) { Say "  - seize FSMO role(s) $($roles -join ', ') onto $me" }
+if ($t) { Say "  - metadata: $($t.NtdsDn)"; Say "  - site server object: $($t.ServerDn)" }
+$compDn = if ($t -and $t.Computer) { $t.Computer.DistinguishedName } elseif ($comp0) { $comp0.DistinguishedName } else { '' }
+if ($compDn) { Say "  - computer account: $compDn" }
+foreach ($o in ($sysvolDfsr + $sysvolFrs)) { Say "  - SYSVOL replication member: $($o.DistinguishedName)" }
+if ($dnsRecs.Count) { Say "  - $($dnsRecs.Count) DNS record(s)$(if (-not $IncludeDns) { ' (listed only - add -IncludeDns to delete them)' }):"; $dnsRecs | ForEach-Object { Say ("      {0,-6} {1}  ({2})  -> {3}" -f $_.Type, $_.Name, $_.Zone, $_.Data) 'DarkGray' } }
+
+if (-not $Yes) {
+    Say ''
+    Say "This permanently removes $short from Active Directory. Make sure a healthy DC has a current system state backup." 'Yellow'
+    $typed = Read-Host "Type the DC name ($short) to continue"
+    if ("$typed".Trim().ToUpper() -ne $short) { Wrn 'Not confirmed - nothing changed.'; Done 1 }
+}
+
+# backup of every object we touch
+$bk = @()
+foreach ($dn in @($(if ($t) { $t.ServerDn; $t.NtdsDn }), $compDn) + @(($sysvolDfsr + $sysvolFrs) | ForEach-Object { $_.DistinguishedName })) {
+    if (-not $dn) { continue }
+    try { $o = Get-ADObject -Identity $dn -Properties * -ErrorAction Stop; $bk += ($o | Select-Object * -ExcludeProperty nTSecurityDescriptor, PropertyNames, AddedProperties, RemovedProperties, ModifiedProperties, PropertyCount) } catch { }
+}
+$bk | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $outDir "$short-objects-backup.json") -Encoding UTF8
+$dnsRecs | Select-Object Zone, Name, Type, Data | Export-Csv -Path (Join-Path $outDir "$short-dns-records.csv") -NoTypeInformation -Encoding UTF8
+Ok "Backed up $($bk.Count) AD object(s) and the DNS record list to $outDir"
+
+# 1. FSMO
+if ($roles.Count) {
+    Say ''; Say "Seizing $($roles -join ', ') onto $me..." 'White'
+    try { Move-ADDirectoryServerOperationMasterRole -Identity $me -OperationMasterRole $roles -Force -Confirm:$false -ErrorAction Stop; Ok "FSMO role(s) now on $me" }
+    catch { Bad "Seizing failed: $($_.Exception.Message) - nothing else was changed."; Done 2 }
+}
+
+# 2. metadata cleanup
+if ($t) {
+    Say ''; Say 'Metadata cleanup (ntdsutil)...' 'White'
+    $nt = & ntdsutil.exe 'popups off' 'metadata cleanup' "remove selected server `"$($t.ServerDn)`"" 'quit' 'quit' 2>&1
+    $nt | Set-Content -Path (Join-Path $outDir 'ntdsutil.log') -Encoding UTF8
+    Start-Sleep -Seconds 3
+    if (Test-AdDn $t.NtdsDn) {
+        Wrn 'ntdsutil left the NTDS Settings object - deleting it directly (also triggers metadata cleanup on 2008+).'
+        try { Remove-ADObject -Identity $t.NtdsDn -Recursive -Confirm:$false -ErrorAction Stop; Ok 'NTDS Settings removed' } catch { Bad "Couldn't remove NTDS Settings: $($_.Exception.Message) (see ntdsutil.log)" }
+    } else { Ok 'Metadata removed (NTDS Settings gone)' }
+    if (Test-AdDn $t.ServerDn) {
+        try { Remove-ADObject -Identity $t.ServerDn -Recursive -Confirm:$false -ErrorAction Stop; Ok "Site server object removed ($($t.Site))" } catch { Bad "Couldn't remove the site server object: $($_.Exception.Message)" }
+    } else { Ok 'Site server object gone' }
+}
+
+# 3. computer account + SYSVOL members
+if ($compDn -and (Test-AdDn $compDn)) {
+    try { Set-ADObject -Identity $compDn -ProtectedFromAccidentalDeletion:$false -ErrorAction SilentlyContinue; Remove-ADObject -Identity $compDn -Recursive -Confirm:$false -ErrorAction Stop; Ok 'Computer account removed' }
+    catch { Bad "Couldn't remove the computer account: $($_.Exception.Message)" }
+} elseif ($compDn) { Ok 'Computer account gone' }
+foreach ($o in ($sysvolDfsr + $sysvolFrs)) {
+    if (Test-AdDn $o.DistinguishedName) {
+        try { Remove-ADObject -Identity $o.DistinguishedName -Recursive -Confirm:$false -ErrorAction Stop; Ok "SYSVOL member removed: $($o.Name)" } catch { Bad "Couldn't remove $($o.DistinguishedName): $($_.Exception.Message)" }
+    }
+}
+
+# 4. DNS
+if ($dnsRecs.Count) {
+    if ($IncludeDns) {
+        $n = 0; foreach ($r in $dnsRecs) { try { Remove-DnsServerResourceRecord -ZoneName $r.Zone -InputObject $r.Rec -Force -ErrorAction Stop; $n++ } catch { Wrn "DNS $($r.Type) $($r.Name) ($($r.Zone)): $($_.Exception.Message)" } }
+        Ok "$n of $($dnsRecs.Count) DNS record(s) deleted"
+    } else { Wrn "$($dnsRecs.Count) DNS record(s) still point at $short (list in $short-dns-records.csv) - re-run with -IncludeDns, or delete them in DNS Manager." }
+}
+
+Say ''; Say 'Next' 'White'
+Say "  repadmin /syncall /AdeP        (push the change to every DC)"
+Say "  repadmin /replsummary          (no more failures for $short after the next cycle)"
+Say "  dcdiag /q                      (should be quiet)"
+Say "  Also: DHCP scope DNS servers, static DNS settings and DNS forwarders that still list $short / $($a.Ip)$(if ($roles -contains 'PDCEmulator') { "; $me is now the PDC emulator - set it as the domain's time source (w32tm /config /manualpeerlist:pool.ntp.org /syncfromflags:manual /reliable:yes /update)" })."
+Say ''; Info "Logs and backup: $outDir"
+Done ([int]($script:Fail -gt 0) * 2 + [int]($script:Fail -eq 0 -and $script:Warn -gt 0))
+'@
 #endregion
 
 #region -------------------------------------------------------------- Main
@@ -27060,8 +27405,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC/89Gh6OgTPw1y
-# ehiVM4vFvumUkK+DcJbFOqXnu9QLhKCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBJlWZRkW737OCw
+# ZmkKaGy7L4u6wTe/Cn11isgMxtDfyqCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -27198,33 +27543,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCAKk0ibUkBC4doal7dYeC3XEEkdPa+9BE+CxU8zcWKbGDANBgkqhkiG9w0BAQEF
-# AASCAgA7PSDrmJjvTb17Ic7raRK7mxxt/mWtApr/yllVwccj0voGJ3+SFGXGyzkj
-# hAwQ2Tgyiqm8OFJcYEZUCWL6cFmydHbt5VQ7k0+0f693ljG0hULa6k/4Z61y/PM4
-# 3q6fna9H1B1ewdRiTrzEUv3/wAvOdRIvWC1UkQgQ7RTuQdPrkHVdjdJ0izXr41X7
-# nRFRIgZLO6dolSLLSY0ghwnJM3lnDYSC6kSHFkxsdwXWnpzvE48nob1QytQHbeH5
-# 0QKqpDhRtOEHVHkwcqn99W8nyZcn/bCLW2RcjQZP/ZDVgbkTheqRWUVa6H/dSSUu
-# 4NhWlEUbgRd45MyJFtGryBInhu945dvh0g92KXa6neIwbMABDdrfdgInnzHMUZoh
-# 1wmOVhqIUWJyUlbuRKZUmx+z0tgHitClCKBgyYB7xqhXVEebYDZ4l7zE9J3OM2ON
-# /GepH3v/+d1ZlV8U30bF4fonB45gsFAWRidHmNsR2YVR2zmIicoTIr1u0i8TdrC2
-# rfY/086X4/7ImP0YWbMhAmoGnfZRHVGHb3wEas+aqE0+E+fNn9Bea9yZqPDcCN4j
-# /K9eoc/b7Plz3jKfbWFmeZpr/3HMHt70b2SgVbFwQ3AeoJxxB6NpTputiAxGAbUa
-# +0ZK/5VGzCid3MSPy9TSzioJUlupvm9NeO1VTXnsSH31GKtRwaGCAyYwggMiBgkq
+# BCC2IDzGbvNFmEhQo6Sf6AOQl5kNM5GPL8d2wGeT3pu7kDANBgkqhkiG9w0BAQEF
+# AASCAgCT/M9kf1+Izzon5E6CQB3YxrFl6eNrlPURMAWe0gUIeuBOXUArhnWg11Ey
+# opWp9pkBgF0/wXVZrcbNTUdXpoi4TvXuwPjVteHVwJM+PIcTXPalxIoTv789TC/w
+# uy72TOlNjRcUEhqoI6fLFdjQDNkSNo+caAbD41N/R9M2SpU+Zbce6dVO4ET4TOpO
+# 82zeIb8PLDZqrp8mMRMC0+ZrGzBQGgMyM01Vf4tfyIwrKCbGKJy5VB5zvg+QpdRn
+# WzO27UH3PRo4bHHNJP1HQaBQTi9EwsT7QmZdTkOYAVUu8YT5UX9CA+4b02RUKvAA
+# PZLdBhU7lepp7PeA7Fg4ODSDc3cMYwQdHR+k40T1oaMetmZ8VVidB+Xi94gI1LqJ
+# cNMNSJpYys21TTO9y6PPZjYLQL7u+aEC9gXCfOJ4AyaKthA/m/8SpIAdVWwNryMz
+# LoIQ/Z89FoFbgAlHIZL98myLXsjmfM07Q8pZLf12PNpi/n7dB08O4BDLw1tQXsux
+# KFb/vmr4FFWJJWEVZ84Cw9ILTl8MPMvrmgq86xakIiDERBrh4Fpd0nb2J5rYT9dg
+# 9g/40jLYR/eptOK1eSOjy52t3Mr41rM/PUochimMqnVaa3Gyp8mi92i1ozE4Z6Ic
+# 7FY/xuifsmt4do01Vmx8IvdRVcTFerQIrIpHJpeKix+LbXFhu6GCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMDMyMDMyMTBaMC8GCSqGSIb3DQEJBDEiBCBK9EMi
-# X+mAefwexynsessdRMaIusth2QIjwqIu1wej9DANBgkqhkiG9w0BAQEFAASCAgBv
-# X6vip6iuColw6malkFj5PqQStfc+zEydIUV49lh2T5YaPrtmb1O7rtd3ApnPk4Jt
-# nCznGTm2qIK7sDtsFbQ8Fgnz7/WeK9Rg+8sOVFGhp2KpjvzEbzJapvLD6T9UNAvW
-# Mybs1wsUcKKCgyS+OM6TqQONOS98tnj3aLSbeex5ScPSHezmM5V37lcFuKsMI/Nt
-# tyW28Dz+Ue3j5kfZYv6ICVdIaplp5FADvOnmP1x8ed/jFjOJ2KnQ8ae/MDadTtyl
-# oS2XitoZGUjvVBPaij9vYQ2bITZwKY5m2WP3/CXhp48bgy1j7VjfKmEEML8ersK7
-# Ur5Ix6XdVbwN6ZWszKZQ25paER2kvkgQjMjwDpDM6HHaUUUEjttLas9a2bC4umUM
-# dFyd0FD7LH/+Ux3+ykRsto9s8unuxwJwNw35C7Duj8c2b0GVjj+/kGELxJn5SUN2
-# JNq6QWeaEmuVz53X3ayEs7Tw0BSC/z55sjMzmEH1J+FRtKP7yqyimQs0yS2DAsvI
-# 1bFTLWh2HaKieqxYymWuFy7Z99cLYOnaEt/ueFxsVWLXp7ZxOXvbTnyaErxk/Al5
-# z4koTDc7Y5XxEhzTgBhiNAb6ZjDx6ZVEWlG9DVNcF7IOqG7ihOawR253O97ysTlK
-# BfzadAEJ8Ellmq7syQrfaB451zvgi2fJZKdLTosWZA==
+# CSqGSIb3DQEJBTEPFw0yNjEyMDMyMjAyMTBaMC8GCSqGSIb3DQEJBDEiBCBwF+EI
+# VhoINaviOWuclnR58T3YVkkDrrwLDwqG83Ib5TANBgkqhkiG9w0BAQEFAASCAgAJ
+# xQWSw0Rs6UQIKrLSHyq+N2PLYKyBaWg5XDDBzC2oSHPMny5NlyJ1Fb6pYiSQo7se
+# P4tD2qIeZQEr181UmHx3ksCtuMqQ+6V0B6/pkooDpW/3EF0l3WMXxmCUUMquyd9I
+# 3n6ZFIl0xcmgQbXFlltS+8N+DboClz3VjKsi5kj60jOTZso3PV6RddZrn5SMhvE8
+# fpfFTNelaOPJxKS2Z54SLmZHjqrvweCHVM45llrrY+/iLBMyhbn8FcmoyBnsDsPY
+# aOGJxOgTI4fqtltLRckMUoaREjllZ3rQqMzOpvEDtdSiO6uBCsf88k+QvUBnUohI
+# pX0Sw0idfObXYTCr44k1Z6hEZq8aRPDtBbiRcndM90OkHf6mFX/6pEYca14NeT7M
+# gcuekt+kddHqKmG6dwaLnujtg/dti1N/F6rtVxyJLCAbkD8p72sTkAMmWXDIdtEN
+# WkmiP3F3cywRTuIOgfI5fptrfoTyPBjDTpTy+U8hE9oAddtBpmodyzg0NkPqeYt1
+# vV9+7uKc5E5AQ9q93OxM0LvR+RLoVLkKrMM8yv+qVfjlTk79aLE743V4nP6RFzZR
+# NZ3SdvwHdX26qq+uHlcCwPNz8wv+pRzVuhV9GPACFEJ5hwTJgqyiEvDF43sGDi+7
+# LqDaACKI5rgKnMUvqrARugsthED2RT1ysxglJX//+A==
 # SIG # End signature block
