@@ -77,7 +77,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Script:ToolkitVersion = '2.0.6'
+$Script:ToolkitVersion = '2.0.7'
 $Script:Auto = [bool]$SelfTest
 $Script:LastToolExit = $null
 $Script:OutRoot  = $OutputRoot
@@ -474,6 +474,25 @@ function Invoke-FeatureUpgrade {
         if (-not (Confirm-Change 'Upgrade this PC to the current Windows 11 feature release.')) { return }
     }
     Invoke-Tool 'Invoke-SDSIFeatureUpgrade' $p | Out-Null
+}
+
+function Invoke-EntraConnectUpgrade {
+    Write-Title 'Entra Connect Sync (AD Sync) upgrade - check / prepare / post-check'
+    Write-Host '  Microsoft supports Entra Connect upgrades only through its wizard (no silent install), so this does'
+    Write-Host '  everything around it. Check = read-only pre-flight (version vs minimum, staging mode, .NET, TLS, installer).'
+    Write-Host '  Prepare = back up the sync config + custom rules, pause the scheduler, launch AzureADConnect.msi.'
+    Write-Host '  PostCheck = after the wizard: verify version / staging mode / rules, turn the scheduler back on.'
+    Write-Host '  The installer comes only from the Entra admin center: Identity > Hybrid management > Microsoft Entra Connect.'
+    $mode = "$(Read-Default 'Mode (Check / Prepare / PostCheck)' 'Check')"
+    if ($mode -notmatch '^(?i)(check|prepare|postcheck)$') { Write-Host '  Pick Check, Prepare or PostCheck.' -ForegroundColor Yellow; return }
+    $p = [ordered]@{ Mode = $(if ($mode -match '^(?i)postcheck$') { 'PostCheck' } else { (Get-Culture).TextInfo.ToTitleCase($mode.ToLower()) }) }
+    if ($p.Mode -in 'Check', 'Prepare') { $p.InstallerPath = "$(Read-Default 'Path to AzureADConnect.msi (blank = skip installer checks)' '')" }
+    if ($p.Mode -eq 'Prepare') {
+        if (-not $p.InstallerPath) { Write-Host '  Prepare needs the AzureADConnect.msi path.' -ForegroundColor Yellow; return }
+        if (-not (Confirm-Change 'Back up the sync config, pause the sync scheduler and launch the Entra Connect installer.')) { return }
+    }
+    if ($p.Mode -eq 'PostCheck') { $p.StartSync = Read-YesNo 'Run a delta sync and show the result?' $true }
+    Invoke-Tool 'Update-EntraConnectSync' $p | Out-Null
 }
 
 function Invoke-RemoveBlockKB {
@@ -4216,6 +4235,7 @@ $Script:Menu = @(
     @{               Text = 'Export BitLocker recovery keys from AD';                                        Action = { Invoke-BitLockerExport } }
     @{               Text = 'Export LAPS passwords from AD (legacy + Windows LAPS)';                         Action = { Invoke-LAPSExport } }
     @{ Test='safe'; Text = 'Azure AD / Entra Connect Sync (ADSync) status + self-heal';                     Action = { Invoke-ADSyncStatus } }
+    @{               Text = '[!] Entra Connect Sync upgrade (check / backup + launch wizard / post-check)';  Action = { Invoke-EntraConnectUpgrade } }
     @{ Test='safe'; Text = 'Backup / VSS health (VSS writers, shadow storage, WSB, backup agents)';         Action = { Invoke-BackupVssHealth } }
     @{ Test='safe'; Text = 'Folder permissions (ACL) export';                                               Action = { Invoke-AclExport } }
     @{ Test='safe'; Text = 'SharePoint/OneDrive migration - bad names, long paths, QB/Access/PST blockers'; Action = { Invoke-IllegalNameCheck } }
@@ -26674,6 +26694,309 @@ if ($results.Count -eq 0) {
 if ($scanErrors.Count -gt 0) { Write-Host "$($scanErrors.Count) path(s) could not be read (access denied or too long) - run as an admin to cover everything." -ForegroundColor DarkYellow }
 Write-Host "Report: $report" -ForegroundColor Cyan
 '@
+
+# ======================= Update-EntraConnectSync.ps1 =======================
+$Script:Payloads['Update-EntraConnectSync'] = @'
+<#
+.SYNOPSIS
+    Upgrades Microsoft Entra Connect Sync (Azure AD Connect / ADSync) in place, safely.
+
+.DESCRIPTION
+    Microsoft supports Entra Connect installs and upgrades only through its wizard: an unattended,
+    silent install isn't supported. This script does everything around the wizard:
+
+      -Mode Check      (default) Read-only pre-flight. Shows the installed version against the minimum,
+                       staging mode, the scheduler, sync runs in progress, .NET 4.7.2, TLS 1.2, OS, free
+                       disk space, database size and the installer's version and signature. Changes nothing.
+      -Mode Prepare    Runs Check, then:
+                         1. backs up the sync configuration (Get-ADSyncServerConfiguration), the custom sync
+                            rules and the server's state to C:\ProgramData\SigmaDataSystems\EntraConnectUpgrade\<time>
+                         2. pauses the sync scheduler and waits for any running sync to finish
+                         3. launches the installer (AzureADConnect.msi). You complete the wizard.
+      -Mode PostCheck  Run after the wizard closes. Compares against the backup:
+                         - new version installed, service running
+                         - staging mode unchanged (a standby must stay a standby)
+                         - custom sync rules still there
+                         - turns the scheduler back on if it was on before, lists connector overrides
+                         - -StartSync runs a delta sync and shows the result
+
+    Works on any client's sync server (active or staging). No client-specific values.
+
+.PARAMETER InstallerPath
+    Path to AzureADConnect.msi. Microsoft only offers it in the Microsoft Entra admin center
+    (Identity > Hybrid management > Microsoft Entra Connect > Connect Sync > Get started / Download).
+    Required for -Mode Prepare; optional for Check (adds the installer checks).
+
+.PARAMETER MinimumVersion
+    Version the server must reach. Default 2.6.84.0 (Microsoft's requirement by April 7, 2027).
+
+.PARAMETER Force
+    Prepare even when a pre-check fails (for example the installer isn't newer than what's installed).
+
+.EXAMPLE
+    .\Update-EntraConnectSync.ps1                                                     # read-only check
+    .\Update-EntraConnectSync.ps1 -Mode Check   -InstallerPath C:\temp\AzureADConnect.msi
+    .\Update-EntraConnectSync.ps1 -Mode Prepare -InstallerPath C:\temp\AzureADConnect.msi
+    .\Update-EntraConnectSync.ps1 -Mode PostCheck -StartSync
+
+.NOTES
+    Sigma Data Systems Inc. - run as administrator on the Entra Connect server.
+    Exit code: 0 = OK, 1 = warnings / blocked, 2 = error.
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('Check', 'Prepare', 'PostCheck')][string]$Mode = 'Check',
+    [string]$InstallerPath,
+    [string]$MinimumVersion = '2.6.84.0',
+    [string]$WorkRoot = "$env:ProgramData\SigmaDataSystems\EntraConnectUpgrade",
+    [int]$WaitForSyncMinutes = 30,
+    [switch]$StartSync,
+    [switch]$Force
+)
+
+$ErrorActionPreference = 'Continue'
+$ScriptVersion = '2026.12.3.1'
+$script:Warn = 0; $script:Fail = 0
+
+function Say([string]$t, [string]$c = 'Gray') { Write-Host $t -ForegroundColor $c }
+function Head([string]$t) { Write-Host ''; Write-Host "== $t ==" -ForegroundColor Cyan }
+function Ok([string]$t)   { Write-Host "  [OK]   $t" -ForegroundColor Green }
+function Wn([string]$t)   { Write-Host "  [WARN] $t" -ForegroundColor Yellow; $script:Warn++ }
+function Bad([string]$t)  { Write-Host "  [FAIL] $t" -ForegroundColor Red; $script:Fail++ }
+function Info([string]$t) { Write-Host "         $t" -ForegroundColor Gray }
+
+function Get-InstalledVersion {
+    $f = Join-Path $env:ProgramFiles 'Microsoft Azure AD Sync\Bin\miiserver.exe'
+    if (Test-Path -LiteralPath $f) { try { return [version]((Get-Item -LiteralPath $f).VersionInfo.FileVersion -replace '[^\d\.].*$', '') } catch { } }
+    $null
+}
+function Get-MsiVersion([string]$path) {
+    try {
+        $wi = New-Object -ComObject WindowsInstaller.Installer
+        $db = $wi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $wi, @($path, 0))
+        $vw = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @("SELECT Value FROM Property WHERE Property='ProductVersion'"))
+        [void]$vw.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $vw, $null)
+        $rec = $vw.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $vw, $null)
+        $v = $rec.GetType().InvokeMember('StringData', 'GetProperty', $null, $rec, 1)
+        [void]$vw.GetType().InvokeMember('Close', 'InvokeMethod', $null, $vw, $null)
+        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($wi) | Out-Null
+        return [version]$v
+    } catch { $null }
+}
+function Get-SyncState {
+    $s = [ordered]@{ Version = "$(Get-InstalledVersion)"; Service = "$((Get-Service ADSync -ErrorAction SilentlyContinue).Status)"; Computer = $env:COMPUTERNAME; Taken = (Get-Date).ToString('s') }
+    try {
+        $sch = Get-ADSyncScheduler -ErrorAction Stop
+        $s.SyncCycleEnabled = [bool]$sch.SyncCycleEnabled; $s.StagingModeEnabled = [bool]$sch.StagingModeEnabled
+        $s.Interval = "$($sch.CurrentlyEffectiveSyncCycleInterval)"
+    } catch { $s.SchedulerError = $_.Exception.Message }
+    try { $s.AutoUpgrade = "$((Get-ADSyncAutoUpgrade -ErrorAction Stop))" } catch { }
+    try { $s.Connectors = @(Get-ADSyncConnector -ErrorAction Stop | ForEach-Object { "$($_.Name)" }) } catch { }
+    try { $s.CustomRules = @(Get-ADSyncRule -ErrorAction Stop | Where-Object { -not $_.IsStandardRule } | ForEach-Object { "$($_.Name)" }) } catch { }
+    $s
+}
+function Get-Running { try { @(Get-ADSyncConnectorRunStatus -ErrorAction Stop | Where-Object { $_ }) } catch { @() } }
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+Say "Entra Connect Sync upgrade helper v$ScriptVersion - Sigma Data Systems Inc. - $env:COMPUTERNAME - mode $Mode" 'White'
+if (-not $isAdmin) { Bad 'Run this from an elevated (Run as administrator) PowerShell.'; exit 2 }
+if (-not (Get-Service ADSync -ErrorAction SilentlyContinue)) { Bad 'The ADSync service is not on this computer - this is not an Entra Connect Sync server.'; exit 2 }
+try { Import-Module ADSync -ErrorAction Stop } catch { Wn "ADSync module didn't load ($($_.Exception.Message)) - some checks are skipped." }
+
+# ---------------------------------------------------------------- PostCheck
+if ($Mode -eq 'PostCheck') {
+    $last = Get-ChildItem -LiteralPath $WorkRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Where-Object { Test-Path (Join-Path $_.FullName 'state-before.json') } | Select-Object -First 1
+    $before = $null
+    if ($last) { try { $before = Get-Content -Raw -LiteralPath (Join-Path $last.FullName 'state-before.json') | ConvertFrom-Json } catch { } }
+    if (-not $before) { Wn "No backup from -Mode Prepare found under $WorkRoot - checking the current state only." }
+    else { Say "Comparing with the backup taken $($before.Taken) ($($last.FullName))" }
+    $now = Get-SyncState
+
+    Head 'Version'
+    $nv = $null; try { $nv = [version]$now.Version } catch { }
+    if (-not $nv) { Bad 'Could not read the installed version.' }
+    elseif ($before -and "$($before.Version)" -and $nv -le [version]$before.Version) { Bad "Still on $nv - the upgrade didn't complete. Re-run the installer." }
+    elseif ($nv -lt [version]$MinimumVersion) { Wn "Upgraded to $nv but that's below the $MinimumVersion minimum - upgrade again with a newer installer." }
+    else { Ok "Version $nv$(if ($before) { " (was $($before.Version))" })" }
+
+    Head 'Service'
+    if ($now.Service -eq 'Running') { Ok 'ADSync is running' } else { Bad "ADSync is '$($now.Service)' - start it: Start-Service ADSync" }
+
+    Head 'Staging mode'
+    if ($null -eq $now.StagingModeEnabled) { Wn "Couldn't read the scheduler: $($now.SchedulerError)" }
+    elseif ($before -and $null -ne $before.StagingModeEnabled -and [bool]$before.StagingModeEnabled -ne [bool]$now.StagingModeEnabled) {
+        Bad "Staging mode CHANGED: was $($before.StagingModeEnabled), now $($now.StagingModeEnabled)."
+        if ($before.StagingModeEnabled) { Info 'This was a standby. Two active servers will both write to the tenant - re-run the wizard > Configure staging mode > tick "Enable staging mode" NOW.' }
+        else { Info 'The active server is now in staging mode, so nothing is exported to Entra. Re-run the wizard > Configure staging mode > untick it.' }
+    } else { Ok "Staging mode: $($now.StagingModeEnabled) (unchanged)" }
+
+    Head 'Custom sync rules'
+    if ($before -and $before.CustomRules) {
+        $missing = @($before.CustomRules | Where-Object { $_ -notin @($now.CustomRules) })
+        if ($missing.Count) { Bad "$($missing.Count) custom rule(s) missing: $($missing -join ', '). Re-import from $($last.FullName)\custom-rules.xml (see the .md)." }
+        else { Ok "$(@($before.CustomRules).Count) custom rule(s) still present" }
+    } else { Ok "Custom rules now: $(@($now.CustomRules).Count)" }
+    Info 'An in-place upgrade resets EDITED out-of-box rules to default; rules you created yourself are kept.'
+
+    Head 'Scheduler'
+    $ov = @(); try { $ov = @(Get-ADSyncSchedulerConnectorOverride -ErrorAction Stop | Where-Object { $_.FullImportRequired -or $_.FullSyncRequired }) } catch { }
+    if ($ov.Count) {
+        Info 'The upgrade asked for a full import / full sync on:'
+        foreach ($o in $ov) { Info ("  connector {0}: full import {1}, full sync {2}" -f $o.ConnectorIdentifier, $o.FullImportRequired, $o.FullSyncRequired) }
+        Info 'These run automatically with the next cycle (it can take a while on large directories).'
+    }
+    $wantOn = $true; if ($before -and $null -ne $before.SyncCycleEnabled) { $wantOn = [bool]$before.SyncCycleEnabled }
+    if ($wantOn -and -not $now.SyncCycleEnabled) {
+        try { Set-ADSyncScheduler -SyncCycleEnabled $true -ErrorAction Stop; Ok 'Scheduler was paused for the upgrade - turned back on' } catch { Bad "Couldn't turn the scheduler back on: $($_.Exception.Message)" }
+    } elseif ($now.SyncCycleEnabled) { Ok 'Scheduler is on' }
+    else { Ok 'Scheduler is off (it was off before the upgrade too)' }
+
+    if ($StartSync) {
+        Head 'Delta sync'
+        if ((Get-Running).Count) { Info 'A sync is already running - not starting another.' }
+        else { try { Start-ADSyncSyncCycle -PolicyType Delta -ErrorAction Stop | Out-Null; Ok 'Delta sync started' } catch { Bad "Start-ADSyncSyncCycle failed: $($_.Exception.Message)" } }
+        $t0 = Get-Date
+        do { Start-Sleep -Seconds 10 } while ((Get-Running).Count -and ((Get-Date) - $t0).TotalMinutes -lt $WaitForSyncMinutes)
+    }
+
+    Head 'Last runs'
+    try {
+        $runs = @(Get-ADSyncRunProfileResult -NumberRequested 8 -ErrorAction Stop)
+        $runs | Select-Object ConnectorName, RunProfileName, Result, StartDate | Format-Table -AutoSize | Out-String | Write-Host
+        $bad = @($runs | Where-Object { "$($_.Result)" -notin 'success', 'completed-no-objects' })
+        if ($bad.Count) { Wn "$($bad.Count) recent run(s) not 'success' - open Synchronization Service Manager to see the errors." }
+        if (-not $now.StagingModeEnabled -and -not @($runs | Where-Object { $_.RunProfileName -match 'Export' }).Count) { Info 'No export in the last runs yet - run again after the next cycle (or use -StartSync).' }
+    } catch { Wn "Couldn't read run history: $($_.Exception.Message)" }
+
+    Head 'Still to do'
+    Info "- Microsoft also requires application-based authentication for the Entra connector by April 7, 2027:"
+    Info '  open the Entra Connect wizard and check for the option to configure application-based authentication.'
+    Info '- If an RMM (N-central) service monitor with self-healing watches ADSync here, take it out of maintenance.'
+    if ($before -and $before.StagingModeEnabled -eq $false) { Info '- Upgrade the standby (staging) server to the same version.' }
+
+    Say ''
+    if ($script:Fail) { Say "RESULT: $($script:Fail) problem(s) - fix the [FAIL] items above." 'Red'; exit 2 }
+    if ($script:Warn) { Say "RESULT: upgraded with $($script:Warn) warning(s)." 'Yellow'; exit 1 }
+    Say 'RESULT: upgrade verified.' 'Green'; exit 0
+}
+
+# ---------------------------------------------------------------- Check (also the first part of Prepare)
+$state = Get-SyncState
+
+Head 'Installed version'
+$cur = $null; try { $cur = [version]$state.Version } catch { }
+if (-not $cur) { Wn 'Could not read the installed version.' }
+elseif ($cur.Major -lt 2) { Bad "$cur is a 1.x build: those are retired and don't sync at all. In-place upgrade works from 1.x Entra Connect, but not from DirSync / Azure AD Sync." }
+elseif ($cur -lt [version]$MinimumVersion) { Wn "$cur is below the $MinimumVersion minimum - upgrade needed." }
+else { Ok "$cur (meets $MinimumVersion)" }
+
+Head 'Role'
+if ($null -eq $state.StagingModeEnabled) { Wn "Couldn't read the scheduler: $($state.SchedulerError)" }
+elseif ($state.StagingModeEnabled) { Ok 'STAGING (standby) server - nothing is exported, so upgrading it is low risk. Microsoft recommends upgrading the staging server first.' }
+else { Ok 'ACTIVE server - sync to Entra pauses during the upgrade (usually minutes; longer if a full sync is needed).' }
+Info "Scheduler on: $($state.SyncCycleEnabled)  interval: $($state.Interval)  auto-upgrade: $($state.AutoUpgrade)"
+Info "Connectors: $(@($state.Connectors) -join ', ')"
+Info "Custom (non-default) sync rules: $(@($state.CustomRules).Count)"
+
+Head 'Sync in progress'
+$run = Get-Running
+if ($run.Count) { Wn "A sync is running on $(@($run | ForEach-Object { $_.ConnectorName }) -join ', '). Prepare waits for it." } else { Ok 'No sync running' }
+
+Head 'Prerequisites'
+$os = Get-CimInstance Win32_OperatingSystem
+if ([int]$os.BuildNumber -ge 14393) { Ok "$($os.Caption) (build $($os.BuildNumber))" } else { Bad "$($os.Caption) - Windows Server 2016 or later is required." }
+$rel = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction SilentlyContinue).Release
+if ($rel -ge 461808) { Ok ".NET Framework 4.7.2 or later (release $rel)" } else { Bad ".NET Framework 4.7.2 or later is required (release $rel) - install it and reboot first." }
+$strong = @('HKLM:\SOFTWARE\Microsoft\.NETFramework\v4.0.30319', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\.NETFramework\v4.0.30319') | ForEach-Object { (Get-ItemProperty $_ -ErrorAction SilentlyContinue).SchUseStrongCrypto }
+$tlsOff = @('Client', 'Server') | Where-Object { (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\$_" -ErrorAction SilentlyContinue).Enabled -eq 0 }
+if ($tlsOff) { Bad "TLS 1.2 is DISABLED in SCHANNEL ($($tlsOff -join ', ')) - Entra Connect needs it." }
+elseif (@($strong | Where-Object { $_ -eq 1 }).Count -eq 2) { Ok 'TLS 1.2 enabled; .NET strong crypto set' }
+else { Wn ".NET SchUseStrongCrypto isn't set to 1 for both 64- and 32-bit - Microsoft's TLS 1.2 guidance for Entra Connect sets it. Usually fine on Server 2016+, but set it if the wizard can't connect." }
+$free = [math]::Round((Get-PSDrive ($env:ProgramFiles.Substring(0, 1))).Free / 1GB, 1)
+if ($free -ge 3) { Ok "$free GB free on the program drive" } else { Wn "Only $free GB free - the upgrade needs room for the new SQL LocalDB files and logs." }
+$mdf = Get-ChildItem (Join-Path $env:ProgramFiles 'Microsoft Azure AD Sync') -Recurse -Include *.mdf -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+$sqlParm = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\ADSync\Parameters' -ErrorAction SilentlyContinue
+if ($mdf) { $gb = [math]::Round($mdf.Length / 1GB, 2); if ($gb -lt 8) { Ok "Database $gb GB (LocalDB, 10 GB limit)" } else { Wn "Database $gb GB - close to the 10 GB LocalDB limit." } }
+elseif ($sqlParm.Server -and $sqlParm.Server -ne '(localdb)') { Info "Uses SQL Server $($sqlParm.Server)\$($sqlParm.SQLInstance) - back up the ADSync database before upgrading." }
+$ui = Get-Process miisclient -ErrorAction SilentlyContinue
+if ($ui) { Wn 'Synchronization Service Manager is open - close it before upgrading.' }
+
+$msiVer = $null
+if ($InstallerPath) {
+    Head 'Installer'
+    if (-not (Test-Path -LiteralPath $InstallerPath)) { Bad "Not found: $InstallerPath" }
+    else {
+        $sig = Get-AuthenticodeSignature -LiteralPath $InstallerPath
+        if ($sig.Status -eq 'Valid' -and "$($sig.SignerCertificate.Subject)" -match 'Microsoft Corporation') { Ok 'Signed by Microsoft (signature valid)' }
+        else { Bad "Signature check failed ($($sig.Status), $($sig.SignerCertificate.Subject)) - download it again from the Entra admin center." }
+        $msiVer = Get-MsiVersion $InstallerPath
+        if (-not $msiVer) { Wn "Couldn't read the installer version." }
+        elseif ($cur -and $msiVer -le $cur) { Bad "Installer is $msiVer - not newer than the installed $cur." }
+        elseif ($msiVer -lt [version]$MinimumVersion) { Wn "Installer is $msiVer - below the $MinimumVersion minimum. Get the latest from the Entra admin center." }
+        else { Ok "Installer version $msiVer" }
+    }
+} elseif ($Mode -eq 'Check') {
+    Info ''
+    Info 'Add -InstallerPath <AzureADConnect.msi> to check the installer too. Microsoft only offers it in the'
+    Info 'Microsoft Entra admin center: Identity > Hybrid management > Microsoft Entra Connect > Connect Sync.'
+}
+
+if ($Mode -eq 'Check') {
+    Say ''
+    if ($script:Fail) { Say "RESULT: $($script:Fail) blocker(s) - fix them before upgrading." 'Red'; exit 1 }
+    if ($script:Warn) { Say "RESULT: ready, with $($script:Warn) warning(s). Next: -Mode Prepare -InstallerPath <msi>" 'Yellow'; exit 1 }
+    Say 'RESULT: ready. Next: -Mode Prepare -InstallerPath <msi>' 'Green'; exit 0
+}
+
+# ---------------------------------------------------------------- Prepare
+if (-not $InstallerPath) { Bad '-Mode Prepare needs -InstallerPath <AzureADConnect.msi>.'; exit 2 }
+if ($script:Fail -and -not $Force) { Say ''; Say "Stopped: $($script:Fail) pre-check(s) failed. Fix them, or add -Force to go ahead anyway." 'Red'; exit 1 }
+
+$dir = Join-Path $WorkRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
+New-Item -ItemType Directory -Path $dir -Force | Out-Null
+try { Start-Transcript -Path (Join-Path $dir 'prepare-transcript.txt') -Force | Out-Null } catch { }
+
+Head 'Backup'
+$state.Installer = "$msiVer"
+$state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $dir 'state-before.json') -Encoding UTF8
+Ok "State saved: $dir\state-before.json"
+try { Get-ADSyncServerConfiguration -Path (Join-Path $dir 'ServerConfiguration') -ErrorAction Stop | Out-Null; Ok 'Sync configuration exported (Get-ADSyncServerConfiguration)' }
+catch { Wn "Get-ADSyncServerConfiguration failed: $($_.Exception.Message)" }
+try {
+    $cr = @(Get-ADSyncRule -ErrorAction Stop | Where-Object { -not $_.IsStandardRule })
+    if ($cr.Count) { $cr | Export-Clixml -LiteralPath (Join-Path $dir 'custom-rules.xml') -Depth 10; Ok "$($cr.Count) custom rule(s) saved: custom-rules.xml" } else { Ok 'No custom rules to save' }
+} catch { Wn "Couldn't export the sync rules: $($_.Exception.Message)" }
+
+Head 'Pause sync'
+if ($state.SyncCycleEnabled) {
+    try { Set-ADSyncScheduler -SyncCycleEnabled $false -ErrorAction Stop; Ok 'Scheduler paused (PostCheck turns it back on)' } catch { Wn "Couldn't pause the scheduler: $($_.Exception.Message)" }
+} else { Ok 'Scheduler was already off' }
+$t0 = Get-Date
+while ((Get-Running).Count -and ((Get-Date) - $t0).TotalMinutes -lt $WaitForSyncMinutes) { Info "Waiting for the running sync to finish... $([int]((Get-Date) - $t0).TotalSeconds) s"; Start-Sleep -Seconds 15 }
+if ((Get-Running).Count) { Wn "A sync is still running after $WaitForSyncMinutes min - the wizard will wait for it or ask." } else { Ok 'No sync running' }
+
+Head 'Launching the installer'
+Info 'Before you click through: if an RMM monitor (N-central) self-heals the ADSync service here, put the'
+Info 'device in maintenance mode or pause that monitor - it can restart ADSync in the middle of the upgrade.'
+Info ''
+Info 'In the wizard:'
+Info '  1. Agree to the terms, then click UPGRADE.'
+Info '  2. Sign in with a Hybrid Identity Administrator (or Global Administrator) account when asked,'
+Info '     and with domain admin / enterprise admin credentials if it asks for AD.'
+if ($state.StagingModeEnabled) {
+    Info '  3. On the last page, make sure "Enable staging mode" is STILL TICKED - this server is a standby.'
+} else {
+    Info '  3. On the last page leave "Start the synchronization process when configuration completes" ticked.'
+}
+Info '  4. Click Upgrade / Install, wait for "Configuration complete", then Exit.'
+Info ''
+Info "Then run:  .\Update-EntraConnectSync.ps1 -Mode PostCheck -StartSync"
+try { Stop-Transcript | Out-Null } catch { }
+Start-Process -FilePath msiexec.exe -ArgumentList @('/i', "`"$InstallerPath`"", '/l*v', "`"$(Join-Path $dir 'msi-install.log')`"")
+Say ''
+Say "Installer started. Backup + logs: $dir" 'Green'
+exit 0
+'@
 #endregion
 
 #region -------------------------------------------------------------- Main
@@ -26733,11 +27056,12 @@ try {
 
 #endregion
 
+
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCcyUB6o0n/4c2q
-# dp6aTJhJEU86o7WCgsyvrORveycBaKCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC/89Gh6OgTPw1y
+# ehiVM4vFvumUkK+DcJbFOqXnu9QLhKCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -26874,33 +27198,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCD5xRb/HoT4WEq8yvoR7Dtzi7UuURwTtlij5uaW2ofGiDANBgkqhkiG9w0BAQEF
-# AASCAgAXP5BJB+afGUo7d2iCc8RJQq7Ux0QAISoaHgmLb6tlBVajupVklhJNU14U
-# PeJB4k/x3hc/hFr545jpD1JAlpYo3azM6zZnfiqs52YuyiIeB4j111xuX/GUiBKg
-# C3fRCSH34a/kuumJNT6sYMApMVbrmjaTcHpVxQTlft5/EwVFZBrAI6IbQsOmjROV
-# DLdiTzp66jgykxoFzd4yNEeJ/bPHCdgXljaXBoMBVyxBKOZlYtlbiujd4yZ5T3WU
-# nQWljIRDHUcmJw7Dw6xc1Fc6iDGq8LOmQBls/GgWm2pfBl2t+S7lhDZMTx62U4+p
-# avRonEv88ss7tUziWtOnM6y4UkK46q8K07duQJb1OLZtJdaDNy/NC/k4rjqkdxFg
-# Gh0RhgzV7ysjkrN4rUho7tElvdjV7/u8MkY57PKXNMjidbS0mKIlfQaj6RJPbXBg
-# oqc3uKZJylt02q6sv7WBWieLJwK1tIsi2FPHCwRiOFFEomFDmhEhsMG/3kU/FEuN
-# e8JsMEQahW/FvF5j01719FezKpwwJhruNzGwOqggtNChlBEKJGpotQPoWvIQomWr
-# SiazKbJgyMcxaIXdWTC4/O8SL4OP4ls/NtJ+YduzVnWSnjI86GLmeVawl6lTSn6m
-# BoWzvacTLmZbS7f21yeb8OzTYn/jbxLshM9Pbjkm70paBlX5YaGCAyYwggMiBgkq
+# BCAKk0ibUkBC4doal7dYeC3XEEkdPa+9BE+CxU8zcWKbGDANBgkqhkiG9w0BAQEF
+# AASCAgA7PSDrmJjvTb17Ic7raRK7mxxt/mWtApr/yllVwccj0voGJ3+SFGXGyzkj
+# hAwQ2Tgyiqm8OFJcYEZUCWL6cFmydHbt5VQ7k0+0f693ljG0hULa6k/4Z61y/PM4
+# 3q6fna9H1B1ewdRiTrzEUv3/wAvOdRIvWC1UkQgQ7RTuQdPrkHVdjdJ0izXr41X7
+# nRFRIgZLO6dolSLLSY0ghwnJM3lnDYSC6kSHFkxsdwXWnpzvE48nob1QytQHbeH5
+# 0QKqpDhRtOEHVHkwcqn99W8nyZcn/bCLW2RcjQZP/ZDVgbkTheqRWUVa6H/dSSUu
+# 4NhWlEUbgRd45MyJFtGryBInhu945dvh0g92KXa6neIwbMABDdrfdgInnzHMUZoh
+# 1wmOVhqIUWJyUlbuRKZUmx+z0tgHitClCKBgyYB7xqhXVEebYDZ4l7zE9J3OM2ON
+# /GepH3v/+d1ZlV8U30bF4fonB45gsFAWRidHmNsR2YVR2zmIicoTIr1u0i8TdrC2
+# rfY/086X4/7ImP0YWbMhAmoGnfZRHVGHb3wEas+aqE0+E+fNn9Bea9yZqPDcCN4j
+# /K9eoc/b7Plz3jKfbWFmeZpr/3HMHt70b2SgVbFwQ3AeoJxxB6NpTputiAxGAbUa
+# +0ZK/5VGzCid3MSPy9TSzioJUlupvm9NeO1VTXnsSH31GKtRwaGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjExMjMxNzMyMTFaMC8GCSqGSIb3DQEJBDEiBCBnOYDF
-# ru6heNhJiuIpfxfbzDgqIsL+4zBAo0EZF4br3zANBgkqhkiG9w0BAQEFAASCAgAH
-# nAs/ehR9KM+MeydOCUxW947mg6AuCFdBGbNi3BkRDJz7oZ9cwqtcm6Lp4OW4hw8a
-# 4V8+fKYDzGrw4IXhI6dgCzLfaJcZSDAPGbiYmvlNQBEP9HgNgRSxGebHKhM3hKN/
-# zPC0y8Ey/FliuMhMyan3tlWA75fe99IrTmdzICWxOyUzVbXm0JLEIWIZsCKt2V2p
-# Eiox7OBTCYqfVnApgn/cVEH5mokLCt4I1VcVb3dbKTny9QFDV1RubRRYqbZGSitj
-# GnMypZ3M3z/poi1eyIMwvdITo6kwSkRsjdT0gEzrb2uORE/78ESszl6e3beqEdNq
-# 60HDt0YnN1p8Ssh2EIaGBxlch6TGqSQQZYGbqdU6Gymhc+FNwpZ72tnfqzbnvFu9
-# c5GJkd1ARv49d8nvnfQ/eOwLiAx4/07rqV3fuCfkHu77SSVac5/iSkld6QwWvg5/
-# Cnpd7R8ZaV2FGpkXWz1321ZcaH/eu/kIkqQuj0IyZfyfKK1E2Z6D24n/4CHBXmGH
-# tGGRmmmFganS/N56vv5qJ2GkFYePQxZG4x33LL+AiJ0K1E26ZO3jas1v0+Pw8ank
-# 6c1ewdQRaOFtwKSrWMDtReQ3CINwh+RQTT/DBfHQH8wqxNQjQB9WOxj1+FtAYMD7
-# kv9/zqxVfRAK2slQdiG5T6FJEdLxRgu+Phs6SetwNw==
+# CSqGSIb3DQEJBTEPFw0yNjEyMDMyMDMyMTBaMC8GCSqGSIb3DQEJBDEiBCBK9EMi
+# X+mAefwexynsessdRMaIusth2QIjwqIu1wej9DANBgkqhkiG9w0BAQEFAASCAgBv
+# X6vip6iuColw6malkFj5PqQStfc+zEydIUV49lh2T5YaPrtmb1O7rtd3ApnPk4Jt
+# nCznGTm2qIK7sDtsFbQ8Fgnz7/WeK9Rg+8sOVFGhp2KpjvzEbzJapvLD6T9UNAvW
+# Mybs1wsUcKKCgyS+OM6TqQONOS98tnj3aLSbeex5ScPSHezmM5V37lcFuKsMI/Nt
+# tyW28Dz+Ue3j5kfZYv6ICVdIaplp5FADvOnmP1x8ed/jFjOJ2KnQ8ae/MDadTtyl
+# oS2XitoZGUjvVBPaij9vYQ2bITZwKY5m2WP3/CXhp48bgy1j7VjfKmEEML8ersK7
+# Ur5Ix6XdVbwN6ZWszKZQ25paER2kvkgQjMjwDpDM6HHaUUUEjttLas9a2bC4umUM
+# dFyd0FD7LH/+Ux3+ykRsto9s8unuxwJwNw35C7Duj8c2b0GVjj+/kGELxJn5SUN2
+# JNq6QWeaEmuVz53X3ayEs7Tw0BSC/z55sjMzmEH1J+FRtKP7yqyimQs0yS2DAsvI
+# 1bFTLWh2HaKieqxYymWuFy7Z99cLYOnaEt/ueFxsVWLXp7ZxOXvbTnyaErxk/Al5
+# z4koTDc7Y5XxEhzTgBhiNAb6ZjDx6ZVEWlG9DVNcF7IOqG7ihOawR253O97ysTlK
+# BfzadAEJ8Ellmq7syQrfaB451zvgi2fJZKdLTosWZA==
 # SIG # End signature block
