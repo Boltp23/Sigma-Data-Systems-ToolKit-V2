@@ -2,7 +2,7 @@
 
 *Prepared by [Sigma Data Systems Inc.](https://sigmadatainc.com/)*
 
-<!-- AUTO-VERSION -->**Current version: v2.0.8** | 147 options | updated 2026-12-03<!-- /AUTO-VERSION -->
+<!-- AUTO-VERSION -->**Current version: v2.0.9** | 148 options | updated 2026-12-04<!-- /AUTO-VERSION -->
 
 ```
   _____ _____ _____ __  __            _____       _______
@@ -14,7 +14,7 @@
 ```
 
 One PowerShell file you can copy to any Windows workstation or server and run.
-It opens a numbered menu of **147 diagnostics, fixes, Microsoft 365 and deployment tasks** for MSP / IT support work.
+It opens a numbered menu of **148 diagnostics, fixes, Microsoft 365 and deployment tasks** for MSP / IT support work.
 Each option either checks something and writes a report, or makes a fix after asking you to confirm.
 
 - **One file, nothing to install.** 36 longer scripts (plus 2 data files) are built into the file as plain, readable text.
@@ -92,7 +92,7 @@ The home screen shows the banner, a line about the machine (host, domain, OS, ad
 | Type | Does |
 |---|---|
 | A section letter (`A`, `C`, `D`...) | Open that section |
-| Any option number (`1`-`147`) | Run that option directly, from any screen |
+| Any option number (`1`-`148`) | Run that option directly, from any screen |
 | `ALL` | List every option |
 | `B` | Back to the section list |
 | `O` | Change the output folder |
@@ -110,7 +110,7 @@ Any option marked `[!]` stops and asks you to **type `YES`** (capitals) before i
 ## All options
 
 <!-- AUTO-OPTIONS:START -->
-<details><summary><b>Quick index of all 147 options</b> (auto-generated from the script, 2026-12-03)</summary>
+<details><summary><b>Quick index of all 148 options</b> (auto-generated from the script, 2026-12-04)</summary>
 
 **A. SYSTEM HEALTH**
 
@@ -214,89 +214,90 @@ Any option marked `[!]` stops and asks you to **type `YES`** (capitals) before i
 77. Unknown / adware program hunt (Prefetch, browser notifications, startup)
 78. Incident response log collection for a time window (4688, PS, Defender, WMI)
 79. N-able Take Control / agent service diagnostics
+80. [!] Install SentinelOne agent (check / install with site token, skips if present)
 
 **J. SOFTWARE / INVENTORY / USERS**
 
-80. Installed software inventory (CSV)
-81. User profiles - size, last use (stale / temp profiles)
-82. Migration inventory (full machine discovery)
-83. Install provenance for a program (when/how/by whom)
-84. .NET / Node.js / Java / Python / VC++ runtime versions
-85. Citrix Workspace app - install state
-86. Time sync (w32time) check / resync
+81. Installed software inventory (CSV)
+82. User profiles - size, last use (stale / temp profiles)
+83. Migration inventory (full machine discovery)
+84. Install provenance for a program (when/how/by whom)
+85. .NET / Node.js / Java / Python / VC++ runtime versions
+86. Citrix Workspace app - install state
+87. Time sync (w32time) check / resync
 
 **K. QUICK FIXES**
 
-87. [!] Print spooler reset (clear stuck jobs)
-88. [!] Microsoft Teams cache clear (classic + new)
-89. [!] Office quick / online repair
-90. OneDrive will not start / sync - diagnostics (policy block, installs, startup, logs)
-91. [!] OneDrive reset
-92. [!] Repair .zip association / reset default browser (per user)
-93. [!] RAM optimizer / business-safe debloat (pick categories, preview, undo-able)
-94. [!] RAM optimizer - undo registry changes
-95. [!] Restore Widgets (reinstall Windows Web Experience Pack, clear Widgets-off policy)
-96. [!] Remove bloatware - legacy list (also removes Teams/OneNote/Dell Command Update)
-97. [!] Power settings - never sleep / hibernate
-98. Check scanner (Panini etc.) hangs / not detected - diagnostics + optional USB power fix
+88. [!] Print spooler reset (clear stuck jobs)
+89. [!] Microsoft Teams cache clear (classic + new)
+90. [!] Office quick / online repair
+91. OneDrive will not start / sync - diagnostics (policy block, installs, startup, logs)
+92. [!] OneDrive reset
+93. [!] Repair .zip association / reset default browser (per user)
+94. [!] RAM optimizer / business-safe debloat (pick categories, preview, undo-able)
+95. [!] RAM optimizer - undo registry changes
+96. [!] Restore Widgets (reinstall Windows Web Experience Pack, clear Widgets-off policy)
+97. [!] Remove bloatware - legacy list (also removes Teams/OneNote/Dell Command Update)
+98. [!] Power settings - never sleep / hibernate
+99. Check scanner (Panini etc.) hangs / not detected - diagnostics + optional USB power fix
 
 **L. SOFTWARE DEPLOYMENT (downloads to C:\temp\Tools)**
 
-99. [!] Install common apps with Ninite (Chrome, Firefox, 7-Zip, Zoom...)
-100. [!] Install apps silently from the vendor (Chrome/Firefox/Edge MSI, Zoom, Teams, OneDrive)
-101. [!] Install Microsoft 365 Apps / Office (ODT, removes OEM Office first)
-102. [!] Remove ALL existing Office (OEM preinstalls, extra languages, MSI)
+100. [!] Install common apps with Ninite (Chrome, Firefox, 7-Zip, Zoom...)
+101. [!] Install apps silently from the vendor (Chrome/Firefox/Edge MSI, Zoom, Teams, OneDrive)
+102. [!] Install Microsoft 365 Apps / Office (ODT, removes OEM Office first)
+103. [!] Remove ALL existing Office (OEM preinstalls, extra languages, MSI)
 
 **M. SYSINTERNALS / NIRSOFT / MICROSOFT TOOLS (downloaded on demand)**
 
-103. NirSoft reports: BlueScreenView, AppCrashView, TurnedOnTimes, LastActivity, USB
-104. Sysinternals Handle - what is locking this file?
-105. Sysinternals ProcDump - dump a hung / crashing program
-106. Download & launch a GUI tool (ProcExp, ProcMon, Autoruns, TCPView, ShellExView...)
-107. Microsoft TSS - official support log collection (SDP)
+104. NirSoft reports: BlueScreenView, AppCrashView, TurnedOnTimes, LastActivity, USB
+105. Sysinternals Handle - what is locking this file?
+106. Sysinternals ProcDump - dump a hung / crashing program
+107. Download & launch a GUI tool (ProcExp, ProcMon, Autoruns, TCPView, ShellExView...)
+108. Microsoft TSS - official support log collection (SDP)
 
 **N. MICROSOFT 365 (Exchange Online / Entra ID / Intune)**
 
-108. M365: set admin account & client tenant (GDAP / partner) for the options below
-109. M365: install / repair PowerShell modules (EXO, Graph, SPO, Teams; EXO 3.7.1 conflict fix)
-110. M365: compromised account AUDIT (rules, forwarding, sign-ins, MFA, apps - HTML)
-111. [!] M365: CONTAIN compromised account (block, revoke, reset, rules, forwarding, unblock send)
-112. M365: inbox rules - one or all mailboxes, suspicious flagged, WHEN created (audit log)
-113. M365: forwarding audit (mailbox forwarding, external forward rules, tenant policy)
-114. M365: message trace (sender / recipient / subject, up to 90 days, delivery detail)
-115. M365: quarantine - find & release messages (shows Spam / Bulk / Phish reason)
-116. M365: why is this sender filtered? (rules, BCL vs SCL, TABL, impersonation) + fixes
-117. M365: SPF / DKIM / DMARC / MX check for all domains (lookup count, DKIM status)
-118. M365: Direct Send / connectors (scanner connector, RejectDirectSend)
-119. M365: top inbound sender / outbound recipient domains (90 days)
-120. M365: mailbox permissions (Full Access / Send As / Send on Behalf)
-121. M365: mailbox sizes, quotas, archive status
-122. M365: mobile devices for a user (lost phone/iPad) + account-only / full wipe
-123. M365: unified audit log search (user / operation / IP, up to 180 days)
-124. M365: sign-in log for a user (IPs, countries, legacy protocols)
-125. M365: MFA report (registered methods, enforcement, per-user state; no P1 needed)
-126. M365: stale / never-used / guest / disabled-but-licensed accounts
-127. M365: admin role members (Global Admin count check)
-128. M365: license report (subscriptions, who has what, wasted licenses)
-129. [!] M365: assign / remove licenses (users, group-based, remove direct)
-130. [!] M365: create a new user (random temp password, license, groups)
-131. M365: app consent audit + admin-consent link (risky app permissions)
-132. M365: app registration secrets / certificates expiring soon
-133. M365: Intune devices (compliance, stale, BitLocker key missing in Entra)
-134. M365: OneDrive folder sharing / permissions for a user
-135. [!] M365: exclude a SharePoint site from a retention policy
-136. M365: tenant hardening audit (legacy auth, forwarding, audit log, Defender, alerts)
-137. M365: security posture audit (134 checks, license-aware, client HTML report)
-138. M365: remediation plan from a posture audit (technical + client summary)
-139. [!] M365: create app registration for unattended automation (cert auth)
-140. [!] THIS PC: force a Hybrid Entra ID join attempt
-141. [!] THIS PC: back up BitLocker recovery key to Entra ID
-142. M365: failed sign-in ALERT check - user + IP -> error codes -> verdict (Augmentt)
-143. M365 IR: Microsoft-Extractor-Suite (Invictus IR) - evidence triage, user or tenant
-144. M365 IR: Hawk - compromised user / tenant investigation
-145. M365 audit: CISA ScubaGear - SCuBA secure-baseline assessment (HTML)
-146. M365 audit: Maester - automated Entra / Exchange / CISA security tests (HTML)
-147. M365: domain impersonation / spoofing - headers, SPF/DMARC, look-alike domains, Direct Send
+109. M365: set admin account & client tenant (GDAP / partner) for the options below
+110. M365: install / repair PowerShell modules (EXO, Graph, SPO, Teams; EXO 3.7.1 conflict fix)
+111. M365: compromised account AUDIT (rules, forwarding, sign-ins, MFA, apps - HTML)
+112. [!] M365: CONTAIN compromised account (block, revoke, reset, rules, forwarding, unblock send)
+113. M365: inbox rules - one or all mailboxes, suspicious flagged, WHEN created (audit log)
+114. M365: forwarding audit (mailbox forwarding, external forward rules, tenant policy)
+115. M365: message trace (sender / recipient / subject, up to 90 days, delivery detail)
+116. M365: quarantine - find & release messages (shows Spam / Bulk / Phish reason)
+117. M365: why is this sender filtered? (rules, BCL vs SCL, TABL, impersonation) + fixes
+118. M365: SPF / DKIM / DMARC / MX check for all domains (lookup count, DKIM status)
+119. M365: Direct Send / connectors (scanner connector, RejectDirectSend)
+120. M365: top inbound sender / outbound recipient domains (90 days)
+121. M365: mailbox permissions (Full Access / Send As / Send on Behalf)
+122. M365: mailbox sizes, quotas, archive status
+123. M365: mobile devices for a user (lost phone/iPad) + account-only / full wipe
+124. M365: unified audit log search (user / operation / IP, up to 180 days)
+125. M365: sign-in log for a user (IPs, countries, legacy protocols)
+126. M365: MFA report (registered methods, enforcement, per-user state; no P1 needed)
+127. M365: stale / never-used / guest / disabled-but-licensed accounts
+128. M365: admin role members (Global Admin count check)
+129. M365: license report (subscriptions, who has what, wasted licenses)
+130. [!] M365: assign / remove licenses (users, group-based, remove direct)
+131. [!] M365: create a new user (random temp password, license, groups)
+132. M365: app consent audit + admin-consent link (risky app permissions)
+133. M365: app registration secrets / certificates expiring soon
+134. M365: Intune devices (compliance, stale, BitLocker key missing in Entra)
+135. M365: OneDrive folder sharing / permissions for a user
+136. [!] M365: exclude a SharePoint site from a retention policy
+137. M365: tenant hardening audit (legacy auth, forwarding, audit log, Defender, alerts)
+138. M365: security posture audit (134 checks, license-aware, client HTML report)
+139. M365: remediation plan from a posture audit (technical + client summary)
+140. [!] M365: create app registration for unattended automation (cert auth)
+141. [!] THIS PC: force a Hybrid Entra ID join attempt
+142. [!] THIS PC: back up BitLocker recovery key to Entra ID
+143. M365: failed sign-in ALERT check - user + IP -> error codes -> verdict (Augmentt)
+144. M365 IR: Microsoft-Extractor-Suite (Invictus IR) - evidence triage, user or tenant
+145. M365 IR: Hawk - compromised user / tenant investigation
+146. M365 audit: CISA ScubaGear - SCuBA secure-baseline assessment (HTML)
+147. M365 audit: Maester - automated Entra / Exchange / CISA security tests (HTML)
+148. M365: domain impersonation / spoofing - headers, SPF/DMARC, look-alike domains, Direct Send
 
 </details>
 <!-- AUTO-OPTIONS:END -->

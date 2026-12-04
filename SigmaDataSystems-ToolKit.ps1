@@ -33,6 +33,9 @@
     report to C:\temp\SelfTest. Add -IncludeSlow and/or -IncludeDownloads for full coverage.
 
 .NOTES
+    v2.0.9 - Install SentinelOne agent (Install-SentinelOne): skips devices that already have it or run another
+             antivirus, checks the installer's SentinelOne signature (and SHA-256 for a download), installs silently
+             with the site token (never logged), confirms the agent service is running, never reboots.
     v2.0.8 - Stale domain controller check / cleanup (Remove-StaleDomainController): finds DCs that are gone but
              still listed (no answer + no replication for 30+ days), removes one safely - ntdsutil metadata
              cleanup, site server object, computer account, SYSVOL members, optional DNS records, FSMO seize.
@@ -80,7 +83,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Script:ToolkitVersion = '2.0.8'
+$Script:ToolkitVersion = '2.0.9'
 $Script:Auto = [bool]$SelfTest
 $Script:LastToolExit = $null
 $Script:OutRoot  = $OutputRoot
@@ -235,7 +238,7 @@ function Invoke-Tool {
     $launchText = "`$host.UI.RawUI.WindowTitle = 'Sigma Data Systems INC ToolKit - $Name'`r`n$cmd`r`nexit `$LASTEXITCODE`r`n"
     [System.IO.File]::WriteAllText($launcher, $launchText, (New-Object System.Text.UTF8Encoding($true)))
 
-    $shown = ($argText -replace "(-\w*(Passphrase|Password|Secret)\w*) '[^']*'", '$1 ********')
+    $shown = ($argText -replace "(-\w*(Passphrase|Password|Secret|Token)\w*) '[^']*'", '$1 ********')
     Write-Host ''
     Write-Host ">> Running $Name$shown$(if ($Exe) { "  [$([IO.Path]::GetFileName($Exe))]" })" -ForegroundColor DarkCyan
     Write-Host ('-' * 78) -ForegroundColor DarkGray
@@ -514,6 +517,29 @@ function Invoke-StaleDcCleanup {
     $p.SeizeRoles = Read-YesNo 'If it holds FSMO roles, seize them onto THIS DC (only if it will never come back)?' $false
     if (-not (Confirm-Change "Remove domain controller $n from Active Directory (metadata cleanup).")) { return }
     Invoke-Tool 'Remove-StaleDomainController' $p | Out-Null
+}
+
+function Invoke-S1Install {
+    Write-Title 'Install SentinelOne agent (skips if present or another AV is installed)'
+    Write-Host '  Needs the customer''s SentinelOne SITE TOKEN (console: Settings > Sites > the customer site > Site Token)'
+    Write-Host '  and the installer (.exe or .msi) - a file / share path, or an https URL plus its SHA-256.'
+    Write-Host '  CHECK only reports: already installed? another antivirus? installer signature OK? Never reboots.'
+    $mode = "$(Read-Default 'Mode (Check / Install)' 'Check')"
+    if ($mode -notmatch '^(?i)(check|install)$') { Write-Host '  Pick Check or Install.' -ForegroundColor Yellow; return }
+    $p = [ordered]@{}
+    $src = "$(Read-Default 'Installer path or https URL (empty = only check this PC)' '')"
+    if ($src -match '^https://') { $p.InstallerUrl = $src; $h = "$(Read-Default 'SHA-256 of the installer (required for a URL)' '')"; if (-not $h) { Write-Host '  A URL needs the SHA-256.' -ForegroundColor Yellow; return }; $p.Sha256 = $h }
+    elseif ($src) { $p.InstallerPath = $src }
+    if ($mode -match '^(?i)check$') { $p.CheckOnly = $true; Invoke-Tool 'Install-SentinelOne' $p | Out-Null; return }
+    if (-not $src) { Write-Host '  Install needs the installer path or URL.' -ForegroundColor Yellow; return }
+    $sec = Read-Host '  Site token (hidden)' -AsSecureString
+    $tok = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
+    if (-not $tok) { Write-Host '  No site token entered.' -ForegroundColor Yellow; return }
+    $p.SiteToken = $tok
+    $p.AllowOtherAv = Read-YesNo 'Install even if another antivirus is found (normally NO - remove it first)?' $false
+    if (-not (Confirm-Change 'Install the SentinelOne agent on this computer (no reboot).')) { return }
+    Invoke-Tool 'Install-SentinelOne' $p | Out-Null
+    $tok = $null; $p.SiteToken = $null
 }
 
 function Invoke-RemoveBlockKB {
@@ -4271,6 +4297,7 @@ $Script:Menu = @(
     @{ Test='safe'; Text = 'Unknown / adware program hunt (Prefetch, browser notifications, startup)';      Action = { Invoke-AdwareHunt } }
     @{ Test='slow'; Text = 'Incident response log collection for a time window (4688, PS, Defender, WMI)';  Action = { Invoke-IRLogCollection } }
     @{ Test='safe'; Text = 'N-able Take Control / agent service diagnostics';                               Action = { Invoke-TakeControlDiag } }
+    @{               Text = '[!] Install SentinelOne agent (check / install with site token, skips if present)'; Action = { Invoke-S1Install } }
     @{ Section = 'SOFTWARE / INVENTORY / USERS' }
     @{ Test='safe'; Text = 'Installed software inventory (CSV)';                                            Action = { Invoke-SoftwareInventory } }
     @{ Test='slow'; Text = 'User profiles - size, last use (stale / temp profiles)';                        Action = { Invoke-UserProfiles } }
@@ -27342,6 +27369,153 @@ Say "  Also: DHCP scope DNS servers, static DNS settings and DNS forwarders that
 Say ''; Info "Logs and backup: $outDir"
 Done ([int]($script:Fail -gt 0) * 2 + [int]($script:Fail -eq 0 -and $script:Warn -gt 0))
 '@
+
+# ======================= Install-SentinelOne.ps1 =======================
+$Script:Payloads['Install-SentinelOne'] = @'
+<#
+.SYNOPSIS
+    Installs the SentinelOne agent on a Windows device that doesn't have it - safe to push to many devices at once.
+
+.DESCRIPTION
+    Universal (no client data in the script): the customer's SentinelOne SITE TOKEN and the installer are passed in.
+    Built to run from N-central (as SYSTEM) on every device the Sigma NOC lists under Health > Protection > No SentinelOne.
+
+    What it does, in order:
+      1. Already installed?  SentinelAgent service present and running -> exit 0, nothing changed.
+                             Present but not running                    -> exit 3 (check the console - not reinstalled,
+                                                                           a running agent's tamper protection would block it).
+      2. Another antivirus?  Sophos, Webroot, Bitdefender, ESET, Malwarebytes, CrowdStrike, Trend Micro, Symantec / Norton,
+                             McAfee, Kaspersky, Avast / AVG -> exit 4 (two real-time AV engines conflict) unless -AllowOtherAv.
+                             Windows Defender is fine - SentinelOne puts it in passive mode itself.
+      3. Gets the installer:  -InstallerPath (local file or UNC share) or -InstallerUrl (HTTPS; -Sha256 required so a
+                             changed file is refused). Checks the Authenticode signature is valid and signed by
+                             SentinelOne / Sentinel Labs - anything else is refused (exit 5).
+      4. Installs silently:  .msi -> msiexec /i <msi> SITE_TOKEN=<token> /qn /norestart
+                             .exe -> <exe> -t <token> -q        (SentinelOne single-file installer, agent 22.1+)
+      5. Verifies:           waits up to 5 minutes for the SentinelAgent service to be running, reports the agent version.
+
+    Never reboots. Never logs the site token (it is masked everywhere). Log: C:\ProgramData\SDSI\SentinelOne\Install-<time>.log
+    The last line of output is one summary line - N-central shows it as the task result.
+
+.PARAMETER SiteToken       The customer's SentinelOne site token (console: Settings > Sites > <site> > Site Token). Required to install.
+.PARAMETER InstallerPath   Full path of the installer (.msi or .exe), e.g. one N-central dropped, or \\server\share\SentinelOneInstaller.exe
+.PARAMETER InstallerUrl    HTTPS URL of the installer. Needs -Sha256.
+.PARAMETER Sha256          SHA-256 of the installer. Required with -InstallerUrl, optional with -InstallerPath.
+.PARAMETER AllowOtherAv    Install even when another antivirus is detected (remove that product first where possible).
+.PARAMETER CheckOnly       Report what would happen (installed? other AV? installer OK?) without installing. -SiteToken not needed.
+.PARAMETER WaitMinutes     How long to wait for the installer (default 20).
+
+.EXAMPLE
+    .\Install-SentinelOne.ps1 -SiteToken '<site token>' -InstallerPath '\\fileserver\it$\SentinelOneInstaller_windows_64bit.exe'
+.EXAMPLE
+    .\Install-SentinelOne.ps1 -SiteToken '<site token>' -InstallerUrl 'https://.../SentinelOneInstaller.exe' -Sha256 '<sha256>'
+.EXAMPLE
+    .\Install-SentinelOne.ps1 -CheckOnly
+
+.NOTES
+    Exit codes: 0 installed now or already installed / 10 installed, reboot needed to finish / 2 bad parameters or not admin /
+    3 agent present but not running / 4 another antivirus found / 5 installer missing, download failed, hash or signature wrong /
+    6 installer failed / 7 installer finished but the agent service isn't running
+    Sigma Data Systems Inc. - Version 2026.12.4.1
+#>
+[CmdletBinding()]
+param(
+    [string]$SiteToken,
+    [string]$InstallerPath,
+    [string]$InstallerUrl,
+    [string]$Sha256,
+    [switch]$AllowOtherAv,
+    [switch]$CheckOnly,
+    [int]$WaitMinutes = 20
+)
+$ErrorActionPreference = 'Stop'
+$ScriptVersion = '2026.12.4.1'
+$LogDir = Join-Path $env:ProgramData 'SDSI\SentinelOne'
+New-Item -ItemType Directory -Path $LogDir -Force -ErrorAction SilentlyContinue | Out-Null
+$LogFile = Join-Path $LogDir ("Install-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
+function Mask([string]$t) { if ($SiteToken -and $SiteToken.Length -ge 8) { $t.Replace($SiteToken, '<site token>') } else { $t } }
+function Log([string]$m) { $l = "{0:s}  {1}" -f (Get-Date), (Mask $m); try { Add-Content -LiteralPath $LogFile -Value $l -Encoding UTF8 } catch { }; Write-Output $l }
+function Done([int]$code, [string]$summary) { Log "RESULT ($code): $summary"; Write-Output "SentinelOne: $(Mask $summary)"; exit $code }
+Get-ChildItem -LiteralPath $LogDir -Filter 'Install-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 20 | Remove-Item -Force -ErrorAction SilentlyContinue
+
+Log "Install-SentinelOne $ScriptVersion on $env:COMPUTERNAME ($((Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).Caption)) as $([Security.Principal.WindowsIdentity]::GetCurrent().Name)$(if ($CheckOnly) { ' - CHECK ONLY' })"
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $admin) { Done 2 'not running as administrator / SYSTEM' }
+
+# ---------- 1. already installed? ----------
+function Get-S1 {
+    $svc = Get-Service -Name 'SentinelAgent' -ErrorAction SilentlyContinue
+    $reg = @(foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+            Get-ItemProperty -Path $k -ErrorAction SilentlyContinue | Where-Object { "$($_.DisplayName)" -match '^Sentinel ?Agent|SentinelOne' } })
+    [pscustomobject]@{ Svc = $svc; Running = [bool]($svc -and $svc.Status -eq 'Running'); Version = "$(if ($reg) { $reg[0].DisplayVersion })"; Listed = [bool]$reg.Count }
+}
+$s1 = Get-S1
+if ($s1.Running) { Done 0 "already installed and running (agent $($s1.Version)) - nothing changed" }
+if ($s1.Svc -or $s1.Listed) { Done 3 "installed (agent $($s1.Version)) but the SentinelAgent service is $(if ($s1.Svc) { $s1.Svc.Status } else { 'missing' }) - check the device in the SentinelOne console; not reinstalled" }
+
+# ---------- 2. another antivirus? ----------
+$avRx = '^(sophos (endpoint|anti-?virus|intercept|home)|webroot|bitdefender|endpoint security tools|eset .*(security|antivirus|endpoint|protect)|malwarebytes|crowdstrike|trend micro|symantec endpoint|norton (360|security|antivirus)|mcafee|kaspersky|avast |avg )'
+$other = @(foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+        Get-ItemProperty -Path $k -ErrorAction SilentlyContinue | Where-Object { "$($_.DisplayName)" -match $avRx } | ForEach-Object { "$($_.DisplayName)".Trim() } }) | Sort-Object -Unique
+try { $sc = @(Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntiVirusProduct -ErrorAction Stop | Where-Object { $_.displayName -notmatch 'Windows Defender|Microsoft Defender|Sentinel' } | ForEach-Object { "$($_.displayName)" }); $other = @($other + $sc | Sort-Object -Unique) } catch { }   # servers have no SecurityCenter2
+if ($other.Count) {
+    Log "other antivirus found: $($other -join ', ')"
+    if (-not $AllowOtherAv) { Done 4 "not installed - another antivirus is present ($($other -join ', ')). Remove it first, or run with -AllowOtherAv" }
+    Log '-AllowOtherAv set - continuing anyway'
+}
+
+# ---------- 3. installer ----------
+if (-not $InstallerPath -and -not $InstallerUrl) { if ($CheckOnly) { Done 0 'CHECK ONLY - SentinelOne missing, no other antivirus found: ready to install' }; Done 2 'no -InstallerPath or -InstallerUrl given' }
+if ($InstallerUrl -and $InstallerUrl -notmatch '^https://') { Done 2 '-InstallerUrl must be https://' }
+if ($InstallerUrl -and -not $Sha256) { Done 2 '-InstallerUrl needs -Sha256 so a changed or swapped file is refused' }
+$work = Join-Path $env:TEMP "SDSI-S1-$([guid]::NewGuid().ToString('N').Substring(0,8))"; New-Item -ItemType Directory -Path $work -Force | Out-Null
+try {
+    if ($InstallerPath) {
+        if (-not (Test-Path -LiteralPath $InstallerPath)) { Done 5 "installer not found: $InstallerPath" }
+        $file = Join-Path $work (Split-Path -Leaf $InstallerPath); Copy-Item -LiteralPath $InstallerPath -Destination $file -Force
+    } else {
+        $name = [IO.Path]::GetFileName(([uri]$InstallerUrl).AbsolutePath); if ($name -notmatch '\.(msi|exe)$') { $name = 'SentinelOneInstaller.exe' }
+        $file = Join-Path $work $name
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Log "downloading $name"
+        try { $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -Uri $InstallerUrl -OutFile $file -UseBasicParsing -TimeoutSec 900 } catch { Done 5 "download failed: $($_.Exception.Message)" }
+    }
+    $ext = [IO.Path]::GetExtension($file).ToLowerInvariant(); if ($ext -notin '.msi', '.exe') { Done 5 "installer must be .msi or .exe (got $ext)" }
+    $len = (Get-Item -LiteralPath $file).Length; Log ("installer {0} ({1:N1} MB)" -f (Split-Path -Leaf $file), ($len / 1MB))
+    if ($Sha256) { $h = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash; if ($h -ne $Sha256.Trim().ToUpperInvariant()) { Done 5 "SHA-256 mismatch - expected $($Sha256.Trim().ToUpperInvariant()), got $h. Not installed." } ; Log 'SHA-256 matches' }
+    $sig = Get-AuthenticodeSignature -LiteralPath $file
+    $signer = "$($sig.SignerCertificate.Subject)"
+    if ($sig.Status -ne 'Valid' -or $signer -notmatch '(?i)Sentinel ?Labs|SentinelOne') { Done 5 "installer signature not accepted (status $($sig.Status), signer '$signer'). Not installed." }
+    Log "signature valid - $signer"
+    $free = (Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':')) -ErrorAction SilentlyContinue).Free
+    if ($free -and $free -lt 2GB) { Done 6 ("only {0:N1} GB free on {1} - SentinelOne needs about 2 GB" -f ($free / 1GB), $env:SystemDrive) }
+    if ($CheckOnly) { Done 0 'CHECK ONLY - SentinelOne missing, no other antivirus, installer signature OK: ready to install' }
+
+    # ---------- 4. install ----------
+    if (-not $SiteToken -or $SiteToken.Trim().Length -lt 20) { Done 2 'no valid -SiteToken given (copy it from the SentinelOne console: Settings > Sites > the customer site > Site Token)' }
+    $SiteToken = $SiteToken.Trim()
+    if ($ext -eq '.msi') {
+        $exe = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+        $msiLog = Join-Path $LogDir ("msi-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
+        $argList = "/i `"$file`" SITE_TOKEN=`"$SiteToken`" /qn /norestart /l*v `"$msiLog`""
+    } else { $exe = $file; $argList = "-t `"$SiteToken`" -q" }
+    Log "running $(Split-Path -Leaf $exe) $(Mask $argList)"
+    $p = Start-Process -FilePath $exe -ArgumentList $argList -PassThru -WindowStyle Hidden
+    if (-not $p.WaitForExit($WaitMinutes * 60000)) { try { $p.Kill() } catch { }; Done 6 "installer still running after $WaitMinutes min - stopped" }
+    $rc = $p.ExitCode; Log "installer exit code $rc"
+    $reboot = $rc -in 3010, 1641, 12
+    if ($rc -ne 0 -and -not $reboot) { Done 6 "installer failed with exit code $rc$(if ($ext -eq '.msi') { " - see $msiLog" })" }
+
+    # ---------- 5. verify ----------
+    $deadline = (Get-Date).AddMinutes(5)
+    do { Start-Sleep -Seconds 10; $s1 = Get-S1 } until ($s1.Running -or (Get-Date) -gt $deadline)
+    if ($s1.Running) { if ($reboot) { Done 10 "installed (agent $($s1.Version)) and running - a reboot is needed to finish (not rebooted)" }; Done 0 "installed - agent $($s1.Version) running" }
+    if ($reboot) { Done 10 "installed - the agent starts after a reboot (installer code $rc, not rebooted)" }
+    Done 7 "installer reported success but the SentinelAgent service isn't running ($(if ($s1.Svc) { $s1.Svc.Status } else { 'no service' }))"
+} finally {
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+}
+'@
 #endregion
 
 #region -------------------------------------------------------------- Main
@@ -27405,8 +27579,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBJlWZRkW737OCw
-# ZmkKaGy7L4u6wTe/Cn11isgMxtDfyqCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA3w5wwhOgNyP+x
+# lwGwKvIsqCFQXy49eFFka+7w5zZVZKCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -27543,33 +27717,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCC2IDzGbvNFmEhQo6Sf6AOQl5kNM5GPL8d2wGeT3pu7kDANBgkqhkiG9w0BAQEF
-# AASCAgCT/M9kf1+Izzon5E6CQB3YxrFl6eNrlPURMAWe0gUIeuBOXUArhnWg11Ey
-# opWp9pkBgF0/wXVZrcbNTUdXpoi4TvXuwPjVteHVwJM+PIcTXPalxIoTv789TC/w
-# uy72TOlNjRcUEhqoI6fLFdjQDNkSNo+caAbD41N/R9M2SpU+Zbce6dVO4ET4TOpO
-# 82zeIb8PLDZqrp8mMRMC0+ZrGzBQGgMyM01Vf4tfyIwrKCbGKJy5VB5zvg+QpdRn
-# WzO27UH3PRo4bHHNJP1HQaBQTi9EwsT7QmZdTkOYAVUu8YT5UX9CA+4b02RUKvAA
-# PZLdBhU7lepp7PeA7Fg4ODSDc3cMYwQdHR+k40T1oaMetmZ8VVidB+Xi94gI1LqJ
-# cNMNSJpYys21TTO9y6PPZjYLQL7u+aEC9gXCfOJ4AyaKthA/m/8SpIAdVWwNryMz
-# LoIQ/Z89FoFbgAlHIZL98myLXsjmfM07Q8pZLf12PNpi/n7dB08O4BDLw1tQXsux
-# KFb/vmr4FFWJJWEVZ84Cw9ILTl8MPMvrmgq86xakIiDERBrh4Fpd0nb2J5rYT9dg
-# 9g/40jLYR/eptOK1eSOjy52t3Mr41rM/PUochimMqnVaa3Gyp8mi92i1ozE4Z6Ic
-# 7FY/xuifsmt4do01Vmx8IvdRVcTFerQIrIpHJpeKix+LbXFhu6GCAyYwggMiBgkq
+# BCAP4JQlMRc8v6xOSEpWuTK08HMB15MnW4V1OuBjKMXgIjANBgkqhkiG9w0BAQEF
+# AASCAgAOHg0a/IujHIZ7euBVNMzn3OWAouMAZxDhUiAzbpAKp1OD7BbsTscylhdR
+# cKDhhpb8KDDEe/zCBxBEr07OFzOiNYFTSRvP5Z1Nhwo2lJTxd0+FEISnhYRm/sdX
+# gVwSmZojBSPaPGAvATco3VDHdlIIymT8nRKHf7C+YLlKkeT72CdWiif8wPIBA6iZ
+# Zi8SiWK8aDVAHcJpLO1EAD9ZE7MuErca3CdtUSn9SeCEFH6dvESnEZrVgvqu1gUX
+# cBi6BqVtC/91fmIIy29VH3Vk9JWCuJhBO+HB0T7Vz6qdlsL5+iEKSWbVlu/pitMu
+# xjMWx+aHsvrw484Nf4HmuhxPyTXztDj2c4cEY8rrPb446v9iTLCmIiYKBFP6GXRP
+# 7Mr2UJndrpaCyi20rW2UTo0gAVSCLCjYU0WHtNCJDRM7kIyrhPViXG3BYX1WQ05/
+# yuXJ+GQx8X+r4UE91Mf6pbr6+diYTm2JLL/PrOsa+Kt5NMemHDnXt7eN4FRvvip9
+# futobKbr7Q3waw9bzYR6zvjDy0vEhEx5KjD9qOaVDHGFi/+va9ei2GbpoUI7meYM
+# hy77GSWSxOWOFOrC3HGUYHMl1nwsO5b9/CUtvmQS97KtmnFwoGS+fbRdpBDezr6u
+# LkGRnMqfGgeg5VoXUClSV+dNruhDZyVq7ngOkmJ+RJ5CL/GMxaGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMDMyMjAyMTBaMC8GCSqGSIb3DQEJBDEiBCBwF+EI
-# VhoINaviOWuclnR58T3YVkkDrrwLDwqG83Ib5TANBgkqhkiG9w0BAQEFAASCAgAJ
-# xQWSw0Rs6UQIKrLSHyq+N2PLYKyBaWg5XDDBzC2oSHPMny5NlyJ1Fb6pYiSQo7se
-# P4tD2qIeZQEr181UmHx3ksCtuMqQ+6V0B6/pkooDpW/3EF0l3WMXxmCUUMquyd9I
-# 3n6ZFIl0xcmgQbXFlltS+8N+DboClz3VjKsi5kj60jOTZso3PV6RddZrn5SMhvE8
-# fpfFTNelaOPJxKS2Z54SLmZHjqrvweCHVM45llrrY+/iLBMyhbn8FcmoyBnsDsPY
-# aOGJxOgTI4fqtltLRckMUoaREjllZ3rQqMzOpvEDtdSiO6uBCsf88k+QvUBnUohI
-# pX0Sw0idfObXYTCr44k1Z6hEZq8aRPDtBbiRcndM90OkHf6mFX/6pEYca14NeT7M
-# gcuekt+kddHqKmG6dwaLnujtg/dti1N/F6rtVxyJLCAbkD8p72sTkAMmWXDIdtEN
-# WkmiP3F3cywRTuIOgfI5fptrfoTyPBjDTpTy+U8hE9oAddtBpmodyzg0NkPqeYt1
-# vV9+7uKc5E5AQ9q93OxM0LvR+RLoVLkKrMM8yv+qVfjlTk79aLE743V4nP6RFzZR
-# NZ3SdvwHdX26qq+uHlcCwPNz8wv+pRzVuhV9GPACFEJ5hwTJgqyiEvDF43sGDi+7
-# LqDaACKI5rgKnMUvqrARugsthED2RT1ysxglJX//+A==
+# CSqGSIb3DQEJBTEPFw0yNjEyMDQxODMyMTBaMC8GCSqGSIb3DQEJBDEiBCAdDsN/
+# oesaNrXb4VhhFsyx1atdJt1PVQOyuJkBHkTVqDANBgkqhkiG9w0BAQEFAASCAgBE
+# MzKrDNbvVaPNmID9xGdTx9R6Kv3PuUUTUrCEpsySh/dMkBnIAyVwE7zEBA7T/WUe
+# GwvVNsYuWdr+Tn0jDmd3HOgHQRGqbwizE90shD1eFRU5rjRIn8mDoqA0iipJNQJC
+# qpc6w47ZhTuffIvTuaUyxRuczJA+kXEXTSEFTVe76cBWTMfDl7rkJ90knD1HkBq2
+# 5BsX80tU3TN4mMtp0FxFtF45b5FujzjdNTBYep7NQvKKIj031zdufZLVSbtiy1Ck
+# Q6WrGPKldHHoql2Bn9/9rHwxrfn5GKcR0WGLkiioy0a6hnJkFMno0/qLcqytRIAq
+# Ak/SAkodRQ8/XuaFe/6ojVl+kYxvyu/bKyXbn/ChukBRCDB6U4OXYq4IJ9EGmSBb
+# OhJDtKZ/khFWN0gQXXwI74rEiAPeVHovFPNPCrWM/Ues9MhuDU+dzYJj9EU4k303
+# pczKvVFZo3DgdL4RyjDBTIPQotbX8dXgMTnfzedHI+5NlIDo56/W9i5Eo1fiVW9t
+# gHJ5X06xMKBfPp0tw4z0QmpLySgP7hMZTidUJ+3NhYhk758Oj3xWk8rAAc/0q9x4
+# IhAljaAfS61qQpltGB+mDHH+a3M3sxh4D1noLSOpdwqbrSB9hSAPtsz+dClOrAoW
+# /hd7pNMMBg0QOahig8buAuQv1vvOAAutXau83u3XXQ==
 # SIG # End signature block
