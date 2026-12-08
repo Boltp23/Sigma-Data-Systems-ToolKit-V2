@@ -33,6 +33,10 @@
     report to C:\temp\SelfTest. Add -IncludeSlow and/or -IncludeDownloads for full coverage.
 
 .NOTES
+    v2.0.10 - Browser extension / adware audit (Get-BrowserExtensionAudit): every user's Chrome / Edge / Brave /
+             Firefox extensions (install source, date, risky permissions), search engine / home page / notification
+             hijacks, recent programs, startup entries, suspicious scheduled tasks, hosts file; -Domain finds where
+             domains from a firewall / web filter log come from. Read-only.
     v2.0.9 - Install SentinelOne agent (Install-SentinelOne): skips devices that already have it or run another
              antivirus, checks the installer's SentinelOne signature (and SHA-256 for a download), installs silently
              with the site token (never logged), confirms the agent service is running, never reboots.
@@ -83,7 +87,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Script:ToolkitVersion = '2.0.9'
+$Script:ToolkitVersion = '2.0.10'
 $Script:Auto = [bool]$SelfTest
 $Script:LastToolExit = $null
 $Script:OutRoot  = $OutputRoot
@@ -540,6 +544,16 @@ function Invoke-S1Install {
     if (-not (Confirm-Change 'Install the SentinelOne agent on this computer (no reboot).')) { return }
     Invoke-Tool 'Install-SentinelOne' $p | Out-Null
     $tok = $null; $p.SiteToken = $null
+}
+
+function Invoke-BrowserExtensionAudit {
+    Write-Title 'Browser extension / adware audit (every user, Chrome / Edge / Brave / Firefox) - read-only'
+    Write-Host '  For a PC the firewall / web filter shows calling adware or malicious domains when the antivirus finds nothing.'
+    $d = "$(Read-Default 'Domains from the firewall log, comma separated (blank = none)' '')"
+    $p = [ordered]@{ Days = [int](Read-Default 'Recently installed = last how many days' 30); OutputPath = (Join-Path $Script:OutRoot 'BrowserAudit') }
+    if ($d) { $p.Domain = @($d -split '[,; ]+' | Where-Object { $_ }) }
+    if (Read-YesNo 'Also read users who are not signed in (loads their registry hive read-only for a moment)?' $false) { $p.IncludeOfflineUsers = $true }
+    Invoke-Tool 'Get-BrowserExtensionAudit' $p | Out-Null
 }
 
 function Invoke-RemoveBlockKB {
@@ -4295,6 +4309,7 @@ $Script:Menu = @(
     @{ Test='net';  Text = 'Sysinternals Sigcheck - unsigned executables in user/ProgramData folders';      Action = { Invoke-SigcheckScan } }
     @{ Test='safe'; Text = 'N-central compromise IOC hunt';                                                 Action = { Invoke-NCentralHunt } }
     @{ Test='safe'; Text = 'Unknown / adware program hunt (Prefetch, browser notifications, startup)';      Action = { Invoke-AdwareHunt } }
+    @{ Test='safe'; Text = 'Browser extension / adware audit (all users, extensions, hijacks, tasks, -domains)'; Action = { Invoke-BrowserExtensionAudit } }
     @{ Test='slow'; Text = 'Incident response log collection for a time window (4688, PS, Defender, WMI)';  Action = { Invoke-IRLogCollection } }
     @{ Test='safe'; Text = 'N-able Take Control / agent service diagnostics';                               Action = { Invoke-TakeControlDiag } }
     @{               Text = '[!] Install SentinelOne agent (check / install with site token, skips if present)'; Action = { Invoke-S1Install } }
@@ -27516,6 +27531,263 @@ try {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 '@
+
+# ======================= Get-BrowserExtensionAudit.ps1 =======================
+$Script:Payloads['Get-BrowserExtensionAudit'] = @'
+<#
+.SYNOPSIS
+    Browser extension / adware audit for one Windows PC - read-only.
+
+.DESCRIPTION
+    Prepared by Sigma Data Systems Inc.
+
+    For a PC the firewall or EDR shows calling home to adware / "malicious" domains when the
+    antivirus finds nothing - usually a browser extension or a bundled program. Lists, for EVERY
+    user profile on the machine:
+      - Chrome, Edge, Brave extensions (all browser profiles): name, ID, version, install date,
+        how it was installed (Web Store / sideloaded / policy / developer mode), enabled or not,
+        risky permissions (all sites, web request, proxy, native messaging, management, ...)
+      - Firefox add-ons (name, ID, version, install date, source, enabled)
+      - Browser hijack settings: default search engine, home page, startup pages, sites allowed
+        to send notifications
+      - Programs installed in the last -Days days (machine + every loaded user hive)
+      - Startup entries (Run / RunOnce keys, Startup folders) and scheduled tasks that start
+        something from a user-writable folder or a script host
+      - The hosts file (non-comment lines)
+    Optional -Domain: every place those domains appear (extension files, browser settings,
+    tasks, startup entries, hosts file) is listed - point it at the domains from the firewall log.
+
+    Changes nothing. Nothing is client-specific: run it on any PC (as SYSTEM from N-central,
+    or as an admin). Reports go to C:\temp\BrowserAudit (or -OutputPath).
+
+.PARAMETER Domain        Domain(s) seen in the firewall / web filter log, e.g. 'wisesecapp.com','unosclick.com'.
+.PARAMETER Days          "Recently installed" window for programs, extensions and tasks (default 30).
+.PARAMETER OutputPath    Report folder (default C:\temp\BrowserAudit).
+.PARAMETER IncludeOfflineUsers  Also read the registry of users who are not signed in (loads their
+                         NTUSER.DAT read-only for a moment, then unloads it). Off by default.
+
+.EXAMPLE
+    .\Get-BrowserExtensionAudit.ps1
+.EXAMPLE
+    .\Get-BrowserExtensionAudit.ps1 -Domain 'wisesecapp.com','wisesecghsot.com','unosclick.com' -Days 60
+
+.NOTES
+    Version 2026.12.8.1 - first version.
+    Exit 0 = nothing flagged, 2 = items flagged for review (N-central shows the last line).
+#>
+[CmdletBinding()]
+param(
+    [string[]]$Domain = @(),
+    [ValidateRange(1, 3650)][int]$Days = 30,
+    [string]$OutputPath = 'C:\temp\BrowserAudit',
+    [switch]$IncludeOfflineUsers
+)
+$ErrorActionPreference = 'Continue'
+$ScriptVersion = '2026.12.8.1'
+$Domain = @($Domain | ForEach-Object { "$_".Trim().ToLowerInvariant() -replace '^https?://', '' -replace '/.*$', '' } | Where-Object { $_ })
+$since = (Get-Date).AddDays(-$Days)
+$flags = New-Object System.Collections.Generic.List[object]
+function Flag([string]$Area, [string]$What, [string]$Why) { $flags.Add([pscustomobject]@{ Area = $Area; What = $What; Why = $Why }) }
+function Sub([string]$t) { Write-Host ''; Write-Host "== $t" -ForegroundColor Cyan }
+Add-Type -AssemblyName System.Web.Extensions -ErrorAction SilentlyContinue
+$json = $null; try { $json = New-Object System.Web.Script.Serialization.JavaScriptSerializer; $json.MaxJsonLength = [int]::MaxValue } catch { }
+# Chrome's Preferences can hold keys that differ only by case - ConvertFrom-Json (PS 5.1) refuses those, the serializer doesn't
+function Read-Json([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $t = $null; try { $fs = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite'); try { $t = (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() } } catch { return $null }
+    if ($json) { try { return $json.DeserializeObject($t) } catch { } }
+    if ($PSVersionTable.PSVersion.Major -ge 6) { try { return ($t | ConvertFrom-Json -AsHashtable) } catch { } }
+    try { return ($t | ConvertFrom-Json) } catch { return $null }
+}
+function G($o, [string[]]$path) { foreach ($k in $path) { if ($null -eq $o) { return $null }; if ($o -is [System.Collections.IDictionary]) { $o = if ($o.Contains($k)) { $o[$k] } else { $null } } elseif ($o.PSObject.Properties[$k]) { $o = $o.$k } else { return $null } }; $o }
+function Keys($o) { if ($o -is [System.Collections.IDictionary]) { @($o.Keys) } elseif ($o) { @($o.PSObject.Properties.Name) } else { @() } }
+function Hit([string]$Text) { if (-not $Text -or -not $Domain.Count) { return '' }; $l = $Text.ToLowerInvariant(); (@($Domain | Where-Object { $l.Contains($_) }) -join ', ') }
+function FromChromeTime($v) { try { $n = [long]"$v"; if ($n -gt 0) { return [datetime]::FromFileTimeUtc($n * 10).ToLocalTime() } } catch { }; $null }   # microseconds since 1601
+
+New-Item -ItemType Directory -Path $OutputPath -Force -ErrorAction SilentlyContinue | Out-Null
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+Write-Host "Browser extension / adware audit $ScriptVersion on $env:COMPUTERNAME - $(Get-Date -Format 'yyyy-MM-dd HH:mm') - read-only"
+if ($Domain.Count) { Write-Host "Looking for: $($Domain -join ', ')" }
+
+$risky = @('<all_urls>', '*://*/*', 'http://*/*', 'https://*/*', 'webRequest', 'webRequestBlocking', 'declarativeNetRequest', 'declarativeNetRequestWithHostAccess', 'proxy', 'nativeMessaging', 'management', 'debugger', 'cookies', 'history', 'privacy', 'searchProvider', 'scripting', 'downloads', 'webNavigation', 'clipboardRead')
+$suspectName = '(?i)search|secur|safe|protect|shield|wise|pdf|convert|coupon|deal|shop|price|weather|map|download|video downloader|tab|new ?tab|speed|vpn|proxy|ad ?block|privacy'
+$locName = @{ 0 = 'unknown'; 1 = 'Web Store'; 2 = 'external (preferences)'; 3 = 'external (registry)'; 4 = 'unpacked / developer mode'; 5 = 'built in'; 6 = 'external download'; 7 = 'policy download'; 8 = 'command line'; 9 = 'policy'; 10 = 'built in' }
+$builtIn = '^(nmmhkkegccagdldgiimedpiccmgmieda|pkedcjkdefgpdelpbcmbmeomcjbeemfm|mhjfbmdgcfjbbpaeojofohoefgiehjai|ghbmnnjooekpmoecnnnilnnbdlolhkhi|jmjflgjpcpepeafmmgdpfkogkghcpiha|ncbjelpjchkpbikbpkcchkhkblodoama|fikbjbembnmfhppjfnmfkahdhfohhjmf|neajdppkdcdipfabeoofebfddakdcjhd|kmendfapggjehodndflmmgagdbamhnfd|mpnpojknpmmopombnjdcgaaiekajbnjb|ihmafllikibpmigkcoadcmckbfhibefp)$'   # Chrome / Edge components
+
+# ---------------------------------------------------------------- user profiles
+$profiles = @(Get-ChildItem "$env:SystemDrive\Users" -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^(Public|Default|Default User|All Users)$' -and (Test-Path (Join-Path $_.FullName 'AppData')) })
+Write-Host "User profiles: $($profiles.Name -join ', ')"
+
+# ---------------------------------------------------------------- Chromium extensions + settings
+$extRows = New-Object System.Collections.Generic.List[object]; $setRows = New-Object System.Collections.Generic.List[object]
+$browsers = @(@{ N = 'Chrome'; P = 'AppData\Local\Google\Chrome\User Data' }, @{ N = 'Edge'; P = 'AppData\Local\Microsoft\Edge\User Data' }, @{ N = 'Brave'; P = 'AppData\Local\BraveSoftware\Brave-Browser\User Data' })
+foreach ($up in $profiles) {
+    foreach ($b in $browsers) {
+        $ud = Join-Path $up.FullName $b.P; if (-not (Test-Path -LiteralPath $ud)) { continue }
+        foreach ($bp in @(Get-ChildItem -LiteralPath $ud -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(Default|Profile \d+|Guest Profile)$' })) {
+            $pref = Read-Json (Join-Path $bp.FullName 'Preferences'); $sec = Read-Json (Join-Path $bp.FullName 'Secure Preferences')
+            $set = @{}; foreach ($src in $pref, $sec) { $s = G $src @('extensions', 'settings'); foreach ($k in (Keys $s)) { $set[$k] = G $s @($k) } }
+            $devMode = [bool](G $pref @('extensions', 'ui', 'developer_mode'))
+            $extDir = Join-Path $bp.FullName 'Extensions'
+            $ids = @(@($set.Keys) + @(Get-ChildItem -LiteralPath $extDir -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)) | Where-Object { $_ -match '^[a-p]{32}$' } | Select-Object -Unique
+            foreach ($id in $ids) {
+                if ($id -match $builtIn) { continue }
+                $s = $set[$id]; $loc = [int]"0$(G $s @('location'))"; if ($loc -eq 5 -or $loc -eq 10) { continue }
+                $vdir = @(Get-ChildItem -LiteralPath (Join-Path $extDir $id) -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)[0]
+                $path = if ($vdir) { $vdir.FullName } else { "$(G $s @('path'))" }
+                $man = if ($vdir) { Read-Json (Join-Path $vdir.FullName 'manifest.json') } else { G $s @('manifest') }
+                if (-not $man -and -not $s) { continue }
+                $name = "$(G $man @('name'))"
+                if ($name -match '^__MSG_(.+)__$' -and $vdir) {   # localized name
+                    $key = $Matches[1]; $dl = "$(G $man @('default_locale'))"; if (-not $dl) { $dl = 'en' }
+                    foreach ($lc in @($dl, 'en', 'en_US')) { $m = Read-Json (Join-Path $vdir.FullName "_locales\$lc\messages.json"); if ($m) { foreach ($k in (Keys $m)) { if ($k -ieq $key) { $name = "$(G $m @($k, 'message'))"; break } } }; if ($name -notmatch '^__MSG_') { break } }
+                }
+                if (-not $name) { $name = '(no name)' }
+                $perms = @(@(G $man @('permissions')) + @(G $man @('host_permissions')) + @(@(G $man @('content_scripts')) | ForEach-Object { G $_ @('matches') }) | ForEach-Object { "$_" } | Where-Object { $_ } | Select-Object -Unique)
+                $rp = @($perms | Where-Object { $risky -contains $_ -or $_ -match '^(\*|https?)://\*/' })
+                $inst = FromChromeTime (G $s @('install_time')); if (-not $inst -and $vdir) { $inst = $vdir.CreationTime }
+                $dis = [int]"0$(G $s @('disable_reasons'))"; $state = G $s @('state'); $enabled = -not ($dis -gt 0 -or "$state" -eq '0')
+                $fromStore = [bool](G $s @('from_webstore')) -or $loc -eq 1 -or "$(G $man @('update_url'))" -match 'clients2\.google\.com|edge\.microsoft\.com'
+                $how = if ($locName.ContainsKey($loc)) { $locName[$loc] } else { "location $loc" }; if ($fromStore -and $loc -ne 1) { $how += ' (store update URL)' }
+                $dHit = ''
+                if ($Domain.Count -and $path -and (Test-Path -LiteralPath $path)) {
+                    $hits = @(); foreach ($f in @(Get-ChildItem -LiteralPath $path -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '^\.(js|json|html?)$' -and $_.Length -lt 5MB } | Select-Object -First 400)) { $h = Hit ([IO.File]::ReadAllText($f.FullName)); if ($h) { $hits += $h } }
+                    $dHit = (@($hits -split ', ' | Where-Object { $_ } | Select-Object -Unique) -join ', ')
+                }
+                $why = @()
+                if ($dHit) { $why += "contains $dHit" }
+                if (-not $fromStore -and $loc -notin 7, 9) { $why += "not from the browser's store ($how)" }
+                if ($rp.Count -and $inst -and $inst -gt $since) { $why += "installed $($inst.ToString('yyyy-MM-dd')) with broad permissions" }
+                if ($name -match $suspectName -and $rp.Count) { $why += 'name typical of adware + broad permissions' }
+                $row = [pscustomobject][ordered]@{ User = $up.Name; Browser = $b.N; BrowserProfile = $bp.Name; Name = $name; Id = $id; Version = "$(G $man @('version'))"; Installed = $(if ($inst) { $inst.ToString('yyyy-MM-dd HH:mm') }); InstalledBy = $how; Enabled = $enabled
+                    RiskyPermissions = ($rp -join ' '); DomainHits = $dHit; DevMode = $devMode; Review = ($why -join '; '); Path = $path }
+                $extRows.Add($row)
+                if ($why.Count) { Flag 'Extension' "$($up.Name) / $($b.N) $($bp.Name): $name [$id]" ($why -join '; ') }
+            }
+            # hijack settings
+            $dsp = G $pref @('default_search_provider_data', 'template_url_data'); $su = @(G $pref @('session', 'startup_urls')); $hp = "$(G $pref @('homepage'))"
+            $notif = @(); $ne = G $pref @('profile', 'content_settings', 'exceptions', 'notifications'); foreach ($k in (Keys $ne)) { if ("$(G $ne @($k, 'setting'))" -eq '1') { $notif += ($k -replace ',\*$', '') } }
+            $srch = "$(G $dsp @('short_name')) $(G $dsp @('url'))".Trim()
+            $setRows.Add([pscustomobject][ordered]@{ User = $up.Name; Browser = $b.N; BrowserProfile = $bp.Name; Search = $srch; HomePage = $hp; StartupPages = (@($su | Where-Object { $_ }) -join ' '); Notifications = ($notif -join ' '); DeveloperMode = $devMode })
+            if ($srch -and $srch -notmatch '(?i)google\.|bing\.com|duckduckgo|yahoo\.com|ecosia|brave\.com|startpage') { Flag 'Search engine' "$($up.Name) / $($b.N) $($bp.Name)" "default search is '$srch'" }
+            $h = Hit "$srch $hp $($su -join ' ') $($notif -join ' ')"; if ($h) { Flag 'Browser settings' "$($up.Name) / $($b.N) $($bp.Name)" "settings mention $h" }
+            if ($notif.Count -gt 5) { Flag 'Notifications' "$($up.Name) / $($b.N) $($bp.Name)" "$($notif.Count) sites allowed to send notifications" }
+        }
+    }
+    # Firefox
+    foreach ($fp in @(Get-ChildItem (Join-Path $up.FullName 'AppData\Roaming\Mozilla\Firefox\Profiles') -Directory -ErrorAction SilentlyContinue)) {
+        $ej = Read-Json (Join-Path $fp.FullName 'extensions.json')
+        foreach ($a in @(G $ej @('addons'))) {
+            if (-not $a -or "$(G $a @('location'))" -match 'app-builtin|app-system') { continue }
+            $id = "$(G $a @('id'))"; $nm = "$(G $a @('defaultLocale', 'name'))"; $it = $null; try { $it = [DateTimeOffset]::FromUnixTimeMilliseconds([long]"$(G $a @('installDate'))").LocalDateTime } catch { }
+            $src = "$(G $a @('sourceURI'))"; $fromAmo = $src -match 'addons\.mozilla\.org|addons\.cdn\.mozilla' -or "$(G $a @('location'))" -eq 'app-profile' -and -not $src
+            $why = @(); if ($src -and $src -notmatch 'mozilla') { $why += "installed from $src" }; if ($it -and $it -gt $since) { $why += "installed $($it.ToString('yyyy-MM-dd'))" }
+            $dHit = Hit "$src $(G $a @('path'))"; if ($dHit) { $why += "mentions $dHit" }
+            $extRows.Add([pscustomobject][ordered]@{ User = $up.Name; Browser = 'Firefox'; BrowserProfile = $fp.Name; Name = $nm; Id = $id; Version = "$(G $a @('version'))"; Installed = $(if ($it) { $it.ToString('yyyy-MM-dd HH:mm') }); InstalledBy = "$(G $a @('location'))"; Enabled = [bool](G $a @('active'))
+                RiskyPermissions = ''; DomainHits = $dHit; DevMode = $false; Review = ($why -join '; '); Path = "$(G $a @('path'))" })
+            if ($why.Count -and ($src -notmatch 'mozilla' -or $dHit)) { Flag 'Extension' "$($up.Name) / Firefox: $nm [$id]" ($why -join '; ') }
+        }
+    }
+}
+Sub "Browser extensions ($($extRows.Count))"
+if ($extRows.Count) { $extRows | Sort-Object { -not $_.Review }, User, Browser, Name | Format-Table User, Browser, Name, Version, Installed, InstalledBy, Enabled, @{ N = 'Review'; E = { $_.Review } } -AutoSize -Wrap | Out-String -Width 220 | Write-Host } else { Write-Host '  none found' }
+Sub 'Browser search / home page / notifications'
+if ($setRows.Count) { $setRows | Format-List | Out-String -Width 220 | Write-Host } else { Write-Host '  no Chromium browser profiles found' }
+
+# ---------------------------------------------------------------- registry: loaded user hives (+ offline ones on request)
+$hives = New-Object System.Collections.Generic.List[object]; $loaded = @()
+try {
+    New-PSDrive -Name HKU -PSProvider Registry -Root HKEY_USERS -ErrorAction SilentlyContinue | Out-Null
+    foreach ($k in @(Get-ChildItem 'HKU:\' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' })) {
+        $u = try { (New-Object Security.Principal.SecurityIdentifier($k.PSChildName)).Translate([Security.Principal.NTAccount]).Value } catch { $k.PSChildName }
+        $hives.Add(@{ Root = "HKU:\$($k.PSChildName)"; User = $u })
+    }
+    if ($IncludeOfflineUsers) {
+        $on = @($hives | ForEach-Object { ($_.User -split '\\')[-1] })
+        foreach ($up in $profiles) {
+            if ($on -contains $up.Name) { continue }
+            $nt = Join-Path $up.FullName 'NTUSER.DAT'; if (-not (Test-Path -LiteralPath $nt)) { continue }
+            $tag = "SDSI_BA_$($up.Name -replace '[^\w]', '_')"
+            & reg.exe load "HKU\$tag" "$nt" 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $loaded += $tag; $hives.Add(@{ Root = "HKU:\$tag"; User = "$($up.Name) (offline)" }) }
+        }
+    }
+} catch { }
+
+# ---------------------------------------------------------------- recently installed programs
+Sub "Programs installed in the last $Days days"
+$unRoots = @(@{ R = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'; U = 'machine' }, @{ R = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'; U = 'machine (32-bit)' })
+foreach ($h in $hives) { $unRoots += @{ R = "$($h.Root)\Software\Microsoft\Windows\CurrentVersion\Uninstall"; U = $h.User } }
+$prog = foreach ($r in $unRoots) {
+    foreach ($k in @(Get-ChildItem -LiteralPath $r.R -ErrorAction SilentlyContinue)) {
+        $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue; if (-not $p.DisplayName -or $p.SystemComponent -eq 1) { continue }
+        $d = $null; if ("$($p.InstallDate)" -match '^\d{8}$') { $d = [datetime]::ParseExact("$($p.InstallDate)", 'yyyyMMdd', $null) } else { $d = $k.LastWriteTime }
+        if ($d -and $d -ge $since.Date) {
+            $loc = "$($p.InstallLocation) $($p.UninstallString)"
+            $why = @(); if ($r.U -ne 'machine' -and $r.U -ne 'machine (32-bit)') { $why += 'per-user install' }; if ($loc -match '(?i)\\AppData\\|\\Temp\\') { $why += 'runs from the user profile' }; if ($p.DisplayName -match $suspectName) { $why += 'name typical of adware' }
+            $hh = Hit "$($p.DisplayName) $($p.Publisher) $loc $($p.URLInfoAbout) $($p.HelpLink)"; if ($hh) { $why += "mentions $hh" }
+            [pscustomobject][ordered]@{ Installed = $d.ToString('yyyy-MM-dd'); Name = $p.DisplayName; Version = $p.DisplayVersion; Publisher = $p.Publisher; Scope = $r.U; Location = $(if ($p.InstallLocation) { $p.InstallLocation } else { $p.UninstallString }); Review = ($why -join '; ') }
+            if ($why.Count -ge 2 -or $hh) { Flag 'Program' "$($p.DisplayName) $($p.DisplayVersion) ($($r.U))" ($why -join '; ') }
+        }
+    }
+}
+$prog = @($prog | Sort-Object Installed -Descending)
+if ($prog.Count) { $prog | Format-Table Installed, Name, Version, Publisher, Scope, Review -AutoSize -Wrap | Out-String -Width 220 | Write-Host } else { Write-Host '  none' }
+
+# ---------------------------------------------------------------- startup entries + scheduled tasks
+Sub 'Startup entries (Run keys, Startup folders)'
+$runRoots = @(@{ R = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'; U = 'machine' }, @{ R = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'; U = 'machine' }, @{ R = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'; U = 'machine (32-bit)' })
+foreach ($h in $hives) { $runRoots += @{ R = "$($h.Root)\Software\Microsoft\Windows\CurrentVersion\Run"; U = $h.User }; $runRoots += @{ R = "$($h.Root)\Software\Microsoft\Windows\CurrentVersion\RunOnce"; U = $h.User } }
+$userWritable = '(?i)\\AppData\\|\\Temp\\|\\Users\\Public\\|\\ProgramData\\(?!Microsoft)|\\Downloads\\'
+$scriptHost = '(?i)(wscript|cscript|mshta|rundll32|regsvr32)(\.exe)?\b|powershell(\.exe)?\s.*(-e(nc)?\s|-w(indowstyle)?\s+h|frombase64|downloadstring|iwr|invoke-webrequest)|https?://'
+$run = @(foreach ($r in $runRoots) {
+    $p = Get-ItemProperty -LiteralPath $r.R -ErrorAction SilentlyContinue; if (-not $p) { continue }
+    foreach ($pr in @($p.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS(Path|ParentPath|ChildName|Drive|Provider)$' })) {
+        $v = "$($pr.Value)"; $why = @(); if ($v -match $userWritable) { $why += 'starts from a user-writable folder' }; if ($v -match $scriptHost) { $why += 'script host / download / URL' }; $hh = Hit $v; if ($hh) { $why += "mentions $hh" }
+        [pscustomobject][ordered]@{ Scope = $r.U; Name = $pr.Name; Command = $v; Review = ($why -join '; ') }
+        if ($why.Count) { Flag 'Startup' "$($r.U): $($pr.Name)" ($why -join '; ') }
+    }
+})
+$sf = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup") + @($profiles | ForEach-Object { Join-Path $_.FullName 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup' })
+foreach ($d in $sf) { foreach ($f in @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' })) {
+    $t = $f.FullName; if ($f.Extension -eq '.lnk') { try { $sh = New-Object -ComObject WScript.Shell; $l = $sh.CreateShortcut($f.FullName); $t = "$($l.TargetPath) $($l.Arguments)" } catch { } }
+    $why = @(); if ($t -match $userWritable) { $why += 'starts from a user-writable folder' }; if ($t -match $scriptHost) { $why += 'script host / download / URL' }; $hh = Hit $t; if ($hh) { $why += "mentions $hh" }
+    $run += [pscustomobject][ordered]@{ Scope = $d; Name = $f.Name; Command = $t; Review = ($why -join '; ') }; if ($why.Count) { Flag 'Startup' "$($f.FullName)" ($why -join '; ') } } }
+if ($run) { @($run) | Format-Table Scope, Name, Command, Review -AutoSize -Wrap | Out-String -Width 220 | Write-Host } else { Write-Host '  none' }
+
+Sub 'Scheduled tasks that start something from a user-writable folder or a script host'
+$tasks = @()
+try {
+    foreach ($t in @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -notmatch '^\\Microsoft\\' })) {
+        foreach ($a in @($t.Actions)) {
+            $cmd = "$($a.Execute) $($a.Arguments)".Trim(); if (-not $cmd) { continue }
+            $why = @(); if ($cmd -match $userWritable) { $why += 'user-writable folder' }; if ($cmd -match $scriptHost) { $why += 'script host / download / URL' }; $hh = Hit $cmd; if ($hh) { $why += "mentions $hh" }
+            $created = $null; try { if ($t.Date) { $created = [datetime]$t.Date } } catch { }
+            if ($why.Count) { $tasks += [pscustomobject][ordered]@{ Task = "$($t.TaskPath)$($t.TaskName)"; State = "$($t.State)"; Author = "$($t.Author)"; Created = $(if ($created) { $created.ToString('yyyy-MM-dd') }); Command = $cmd; Review = ($why -join '; ') }; Flag 'Task' "$($t.TaskPath)$($t.TaskName)" ($why -join '; ') }
+        }
+    }
+} catch { Write-Host "  couldn't read scheduled tasks: $($_.Exception.Message)" -ForegroundColor Yellow }
+if ($tasks.Count) { $tasks | Format-Table Task, State, Created, Command, Review -AutoSize -Wrap | Out-String -Width 220 | Write-Host } else { Write-Host '  none' }
+
+# ---------------------------------------------------------------- hosts file
+Sub 'Hosts file (non-comment lines)'
+$hf = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+$hl = @(Get-Content -LiteralPath $hf -ErrorAction SilentlyContinue | Where-Object { $_ -and $_.Trim() -notmatch '^#' })
+if ($hl.Count) { $hl | ForEach-Object { Write-Host "  $_" }; $hh = Hit ($hl -join ' '); if ($hh) { Flag 'Hosts file' $hf "mentions $hh" }; if ($hl.Count -gt 20) { Flag 'Hosts file' $hf "$($hl.Count) entries" } } else { Write-Host '  none' }
+
+foreach ($tag in $loaded) { [GC]::Collect(); [GC]::WaitForPendingFinalizers(); & reg.exe unload "HKU\$tag" 2>$null | Out-Null }
+
+# ---------------------------------------------------------------- report
+$rep = [ordered]@{ Computer = $env:COMPUTERNAME; At = (Get-Date).ToString('s'); Version = $ScriptVersion; Domains = $Domain; Days = $Days; Flagged = $flags.ToArray(); Extensions = $extRows.ToArray(); BrowserSettings = $setRows.ToArray(); RecentPrograms = @($prog); Startup = @($run); Tasks = @($tasks); Hosts = $hl }
+$base = Join-Path $OutputPath "BrowserAudit_$($env:COMPUTERNAME)_$stamp"
+try { $rep | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$base.json" -Encoding UTF8; $extRows.ToArray() | Export-Csv -LiteralPath "$base-extensions.csv" -NoTypeInformation -Encoding UTF8 } catch { Write-Host "  couldn't write the report: $($_.Exception.Message)" -ForegroundColor Yellow }
+Sub "FLAGGED FOR REVIEW ($($flags.Count))"
+if ($flags.Count) { $flags | Format-Table Area, What, Why -AutoSize -Wrap | Out-String -Width 220 | Write-Host -ForegroundColor Yellow } else { Write-Host '  nothing flagged' -ForegroundColor Green }
+Write-Host "Report: $base.json (+ -extensions.csv)"
+$sum = "$env:COMPUTERNAME - $($extRows.Count) extension(s), $($prog.Count) recent program(s), $(@($tasks).Count) suspicious task(s) - $($flags.Count) flagged for review$(if ($flags.Count) { ': ' + ((@($flags | Select-Object -First 3 | ForEach-Object { $_.What })) -join ' | ') })"
+Write-Host $sum
+exit $(if ($flags.Count) { 2 } else { 0 })
+'@
 #endregion
 
 #region -------------------------------------------------------------- Main
@@ -27579,8 +27851,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA3w5wwhOgNyP+x
-# lwGwKvIsqCFQXy49eFFka+7w5zZVZKCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCANzEW/hGHZ2yb3
+# 8Y050u7jzB6Miy+UwXEC8FmcHa4UQKCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -27717,33 +27989,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCAP4JQlMRc8v6xOSEpWuTK08HMB15MnW4V1OuBjKMXgIjANBgkqhkiG9w0BAQEF
-# AASCAgAOHg0a/IujHIZ7euBVNMzn3OWAouMAZxDhUiAzbpAKp1OD7BbsTscylhdR
-# cKDhhpb8KDDEe/zCBxBEr07OFzOiNYFTSRvP5Z1Nhwo2lJTxd0+FEISnhYRm/sdX
-# gVwSmZojBSPaPGAvATco3VDHdlIIymT8nRKHf7C+YLlKkeT72CdWiif8wPIBA6iZ
-# Zi8SiWK8aDVAHcJpLO1EAD9ZE7MuErca3CdtUSn9SeCEFH6dvESnEZrVgvqu1gUX
-# cBi6BqVtC/91fmIIy29VH3Vk9JWCuJhBO+HB0T7Vz6qdlsL5+iEKSWbVlu/pitMu
-# xjMWx+aHsvrw484Nf4HmuhxPyTXztDj2c4cEY8rrPb446v9iTLCmIiYKBFP6GXRP
-# 7Mr2UJndrpaCyi20rW2UTo0gAVSCLCjYU0WHtNCJDRM7kIyrhPViXG3BYX1WQ05/
-# yuXJ+GQx8X+r4UE91Mf6pbr6+diYTm2JLL/PrOsa+Kt5NMemHDnXt7eN4FRvvip9
-# futobKbr7Q3waw9bzYR6zvjDy0vEhEx5KjD9qOaVDHGFi/+va9ei2GbpoUI7meYM
-# hy77GSWSxOWOFOrC3HGUYHMl1nwsO5b9/CUtvmQS97KtmnFwoGS+fbRdpBDezr6u
-# LkGRnMqfGgeg5VoXUClSV+dNruhDZyVq7ngOkmJ+RJ5CL/GMxaGCAyYwggMiBgkq
+# BCAkSlXW3G9HG3vrhaQZQkJC7ugPxzLOZr20WnGRqY4RwTANBgkqhkiG9w0BAQEF
+# AASCAgA7loVUfSpSPcWydveYjMt018CM8wl9hOBCxw2gQsMAx3ouVmFatwGeWEwp
+# zx8joZzTVHklASoDEQVw4hhfBilk0lPJ+ShE02E+eB3eSui0OdAhgkonankbVU/N
+# qOo8wsuGIi5bRStWrNG5eOsip77jglqfti7W2ArxjIVTsga5f1DP4WeIhim6XIN8
+# ui6tIbq/2GDaiqxGMo9mfqPFlx/r2GxZ6JiqfoE9556HTLeJXg3XNjOChYj5UBw1
+# xaJLMIgA/aW/qt41oqPOITQ/HiZ/GpfA9mI1fDTB/YjNZxasQAb99dDae2m9Qrn0
+# kEdur7gX/RozX/9MDZIYe9lJgVWDWMQ/h/AUAVSFk6tffhT6qhb7pHu11Q0quw1b
+# mIWwron0Qq3Stm8LXTkEF06RPeed1K0AjplJ3BoLuAZIYlv+ytQ7vH+L6U5nc8rX
+# ljRrHnpPFI1oLNUpPXcqEPL5AGTBk9yI4NTuLDkrLiPn5q6DNfDpL3ADHHqBPfDW
+# JkTQo4ThuYVVUdPT57LIm+j0yvSZMIOerfkbozMRdrn+pAKgU0zc5LMlAiHTLJOg
+# wXmu4l6SBrxO3kT1xtW+ZLT+NctzBJEWSzB3zdrJlY4uureE0NAHECnuf2nghVrR
+# O3HUZSP3fa+yaJiAJLsyoIfwzXbhJH4/WkzkK4z7vvMCSfSWrqGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMDQxODMyMTBaMC8GCSqGSIb3DQEJBDEiBCAdDsN/
-# oesaNrXb4VhhFsyx1atdJt1PVQOyuJkBHkTVqDANBgkqhkiG9w0BAQEFAASCAgBE
-# MzKrDNbvVaPNmID9xGdTx9R6Kv3PuUUTUrCEpsySh/dMkBnIAyVwE7zEBA7T/WUe
-# GwvVNsYuWdr+Tn0jDmd3HOgHQRGqbwizE90shD1eFRU5rjRIn8mDoqA0iipJNQJC
-# qpc6w47ZhTuffIvTuaUyxRuczJA+kXEXTSEFTVe76cBWTMfDl7rkJ90knD1HkBq2
-# 5BsX80tU3TN4mMtp0FxFtF45b5FujzjdNTBYep7NQvKKIj031zdufZLVSbtiy1Ck
-# Q6WrGPKldHHoql2Bn9/9rHwxrfn5GKcR0WGLkiioy0a6hnJkFMno0/qLcqytRIAq
-# Ak/SAkodRQ8/XuaFe/6ojVl+kYxvyu/bKyXbn/ChukBRCDB6U4OXYq4IJ9EGmSBb
-# OhJDtKZ/khFWN0gQXXwI74rEiAPeVHovFPNPCrWM/Ues9MhuDU+dzYJj9EU4k303
-# pczKvVFZo3DgdL4RyjDBTIPQotbX8dXgMTnfzedHI+5NlIDo56/W9i5Eo1fiVW9t
-# gHJ5X06xMKBfPp0tw4z0QmpLySgP7hMZTidUJ+3NhYhk758Oj3xWk8rAAc/0q9x4
-# IhAljaAfS61qQpltGB+mDHH+a3M3sxh4D1noLSOpdwqbrSB9hSAPtsz+dClOrAoW
-# /hd7pNMMBg0QOahig8buAuQv1vvOAAutXau83u3XXQ==
+# CSqGSIb3DQEJBTEPFw0yNjEyMDgxNDMyMTBaMC8GCSqGSIb3DQEJBDEiBCD0aDUx
+# OR/BVCPEAXgvh3ALu02XyWJmAqGCMP4W8xvHJTANBgkqhkiG9w0BAQEFAASCAgBi
+# fZ8tQgucmeOs6HIjw6Eki8My/7FqSy9p5bOGh4DjDqA2Ggn8Vw7HvThTFf02BFXs
+# 7w2WkDRp6prjk/1TOaRiyMYkuCdX8tvCFZrYkTEidey9T7LEMRThL/56OfN+1YMv
+# cfnOXaOGiAkOm+MkbNfkH7JE6SF0biFTNL96cD2PXhAvqn3E946bU+uWyqVdcc7f
+# r3jMsXWw7VzwsFIRpsceEdvGx6IP+2kF0W5Hzhp/bGFKVVXjLcPuc37G4qig61XV
+# wwY1DsDgDOQAbrzRH9Wh6kTtbCmoh2isvKytrjg4wLjHfqy0Eegq5l3ul2i/UFP+
+# SYPxOP70aocsDOLo6vmXEKbfCdMXNzkO9MXPRxSbaH7OLEBP29XXLe+ZoOG6zIi5
+# bPlzFrbfEpWPh1UaW/45iLdZx+/Qd6t3JyFRdL4fiF0O2CB1zlF/jSZcXQ9NxwEV
+# IoM+D1VIojcQPJLp+0t6IgB9eiDT67Yp6TElK4MNmJgJB7PPkjfdOs+UQXNJBY/l
+# HQ3bigpad1DUk1DeNL8pTlFFULH/3wpWY6+DkwpVBSolBG+2y8CY8JXZeTfxsX9C
+# cnZNNJ919fumjoKmv6gSboCZxoGRWgJUo8fhXtZUvjX9df47IU0XAt4uCM0ak46M
+# RDsV/kCgpSxaSp4Q2RKgwVeRJdQqr4fwjezHRXXj8g==
 # SIG # End signature block
