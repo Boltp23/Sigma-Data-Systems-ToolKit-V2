@@ -33,6 +33,9 @@
     report to C:\temp\SelfTest. Add -IncludeSlow and/or -IncludeDownloads for full coverage.
 
 .NOTES
+    v2.0.11 - Process memory watchdog (Watch-ProcessMemory): warns the user, then ends one runaway process
+             (default Acrobat, warn 3 GB / end 5 GB private memory) before it exhausts an RDS server's commit;
+             check now, install as a SYSTEM task every minute, status, uninstall; CSV + Application event log.
     v2.0.10 - Browser extension / adware audit (Get-BrowserExtensionAudit): every user's Chrome / Edge / Brave /
              Firefox extensions (install source, date, risky permissions), search engine / home page / notification
              hijacks, recent programs, startup entries, suspicious scheduled tasks, hosts file; -Domain finds where
@@ -87,7 +90,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Script:ToolkitVersion = '2.0.10'
+$Script:ToolkitVersion = '2.0.11'
 $Script:Auto = [bool]$SelfTest
 $Script:LastToolExit = $null
 $Script:OutRoot  = $OutputRoot
@@ -1412,6 +1415,44 @@ function Invoke-RamAudit {
     Write-Host '  (AV/EDR, RMM, VPN, backup, OEM, Teams/browsers), lists bloat and gives prioritised fixes.'
     $secs = Read-Int 'Seconds to sample paging activity' 10
     Invoke-Tool 'Optimize-WindowsMemory' ([ordered]@{ Mode = 'Audit'; OutputPath = (Get-OutDir 'Memory'); SampleSeconds = $secs }) | Out-Null
+}
+
+function Invoke-ProcessWatchdog {
+    Write-Title '[!] Process memory watchdog - warn / end a runaway process (default Acrobat) before it exhausts memory'
+    Write-Host '  For RDS / terminal servers: one user''s runaway program (e.g. Acrobat at 35 GB) can hang Office,'
+    Write-Host '  Outlook, LOB apps and logons for everyone. Logs to C:\ProgramData\SigmaDataSystems\ProcessWatchdog'
+    Write-Host '  and the Application event log (source SDSI-ProcessWatchdog). Sends no e-mail / Teams alerts.'
+    Write-Host '   1 = check now (report only, changes nothing)'
+    Write-Host '   2 = install / update the SYSTEM scheduled task'
+    Write-Host '   3 = status (task + recent log entries)'
+    Write-Host '   4 = uninstall the scheduled task'
+    $m = "$(Read-Default '  Pick' '1')"
+    switch ($m) {
+        '1' {
+            $names = @("$(Read-Default 'Process name(s), comma separated' 'Acrobat')" -split '[,; ]+' | Where-Object { $_ })
+            $p = [ordered]@{ Mode = 'Check'; ProcessName = $names; WarnGB = [double](Read-Default 'Warn limit (GB private memory)' 3); KillGB = [double](Read-Default 'End limit (GB private memory)' 5); ReportOnly = $true }
+            Invoke-Tool 'Watch-ProcessMemory' $p | Out-Null
+        }
+        '2' {
+            $names = @("$(Read-Default 'Process name(s), comma separated' 'Acrobat')" -split '[,; ]+' | Where-Object { $_ })
+            $warn  = [double](Read-Default 'Warn the user at (GB private memory, 0 = no warning)' 3)
+            $kill  = [double](Read-Default 'End the process at (GB private memory)' 5)
+            $every = [int](Read-Default 'Check every how many minutes' 1)
+            $ro    = Read-YesNo 'Report-only trial (log only - no pop-ups, nothing ended)?' $false
+            $what  = "Install scheduled task 'SDSI Process Memory Watchdog' (SYSTEM, every $every min) for $($names -join ', '): warn $warn GB, end $kill GB$(if ($ro) { ' - REPORT ONLY' })."
+            if (Confirm-Change $what) {
+                Invoke-Tool 'Watch-ProcessMemory' ([ordered]@{ Mode = 'Install'; ProcessName = $names; WarnGB = $warn; KillGB = $kill; IntervalMinutes = $every; ReportOnly = $ro }) | Out-Null
+            }
+        }
+        '3' { Invoke-Tool 'Watch-ProcessMemory' ([ordered]@{ Mode = 'Status' }) | Out-Null }
+        '4' {
+            $rm = Read-YesNo 'Also delete the install folder and logs?' $false
+            if (Confirm-Change "Remove the 'SDSI Process Memory Watchdog' scheduled task$(if ($rm) { ' and its folder/logs' }).") {
+                Invoke-Tool 'Watch-ProcessMemory' ([ordered]@{ Mode = 'Uninstall'; RemoveFiles = $rm }) | Out-Null
+            }
+        }
+        default { Write-Host '  Not a valid choice.' -ForegroundColor Red }
+    }
 }
 
 function Invoke-RamOptimizer {
@@ -4329,6 +4370,7 @@ $Script:Menu = @(
     @{               Text = '[!] OneDrive reset';                                                            Action = { Invoke-OneDriveReset } }
     @{               Text = '[!] Repair .zip association / reset default browser (per user)';               Action = { Invoke-ZipBrowserRepair } }
     @{               Text = '[!] RAM optimizer / business-safe debloat (pick categories, preview, undo-able)'; Action = { Invoke-RamOptimizer } }
+    @{               Text = '[!] Process memory watchdog (runaway Acrobat etc. - warn / end, SYSTEM task)'; Action = { Invoke-ProcessWatchdog } }
     @{               Text = '[!] RAM optimizer - undo registry changes';                                     Action = { Invoke-RamOptimizerUndo } }
     @{               Text = '[!] Restore Widgets (reinstall Windows Web Experience Pack, clear Widgets-off policy)'; Action = { Invoke-RestoreWidgets } }
     @{               Text = '[!] Remove bloatware - legacy list (also removes Teams/OneNote/Dell Command Update)'; Action = { Invoke-RemoveBloatware } }
@@ -27788,6 +27830,344 @@ $sum = "$env:COMPUTERNAME - $($extRows.Count) extension(s), $($prog.Count) recen
 Write-Host $sum
 exit $(if ($flags.Count) { 2 } else { 0 })
 '@
+# ======================= Watch-ProcessMemory.ps1 =======================
+$Script:Payloads['Watch-ProcessMemory'] = @'
+<#
+.SYNOPSIS
+    Process memory watchdog - warns about, and optionally ends, any process (default Acrobat)
+    whose private memory (commit) runs away, before it exhausts a server's virtual memory.
+
+.DESCRIPTION
+    Prepared by Sigma Data Systems Inc. - https://sigmadatainc.com/
+
+    Built for Remote Desktop / terminal servers, where one user's runaway program (for example
+    Acrobat reaching 35 GB) can use up the whole server's commit limit and make Office, Outlook,
+    line-of-business apps and even Winlogon hang for every user.
+
+    Universal - nothing is hardcoded to a client, server or user.
+
+    Each check:
+      - Looks at every process named in -ProcessName (all sessions/users).
+      - Above -WarnGB  : logs it and (once per process) pops a message in that user's session.
+      - Above -KillGB  : logs it, tells the user, and ends that one process (unless -ReportOnly).
+      - Logs the system-wide commit level when it is above -CommitWarnPct (log only, never kills).
+    Every event goes to a CSV log and to the Application event log (source SDSI-ProcessWatchdog:
+    ID 4100 = warned, 4101 = ended, 4102 = high system commit, 4103 = report-only hit), so an RMM
+    event monitor can pick them up if you choose to enable one. The script itself sends no e-mail
+    or Teams alerts.
+
+    Modes:
+      Check     - run one check now (default). Use -ReportOnly to change nothing.
+      Install   - copy this script to -InstallPath and register a SYSTEM scheduled task that runs
+                  the check every -IntervalMinutes (and at startup), with the settings given.
+      Uninstall - remove the scheduled task (add -RemoveFiles to delete the install folder/logs).
+      Status    - show the task, its last result and the most recent log entries.
+
+    Exit codes: 0 = nothing over the limits, 2 = something was warned about / ended / reported,
+                1 = error.
+
+.PARAMETER ProcessName
+    Process names to watch, without .exe. Default: Acrobat.
+
+.PARAMETER WarnGB
+    Private memory (GB) at which the user is warned once. Default 3. 0 = no warning step.
+
+.PARAMETER KillGB
+    Private memory (GB) at which the process is ended. Default 5.
+
+.PARAMETER ReportOnly
+    Log and report only - never message users, never end anything.
+
+.PARAMETER NoUserMessage
+    Do not pop up messages in the user's session (still logs, still ends at -KillGB).
+
+.PARAMETER CommitWarnPct
+    Log a "high system commit" event when committed memory is above this % of the commit limit.
+    Default 85. 0 = off.
+
+.EXAMPLE
+    .\Watch-ProcessMemory.ps1 -ReportOnly
+    One read-only check of Acrobat with the default limits.
+
+.EXAMPLE
+    .\Watch-ProcessMemory.ps1 -Mode Install
+    Install the watchdog (Acrobat, warn 3 GB, end at 5 GB, every minute) as a SYSTEM task.
+
+.EXAMPLE
+    .\Watch-ProcessMemory.ps1 -Mode Install -ProcessName Acrobat,AcroCEF -KillGB 6 -IntervalMinutes 2
+
+.EXAMPLE
+    .\Watch-ProcessMemory.ps1 -Mode Status
+    .\Watch-ProcessMemory.ps1 -Mode Uninstall
+
+.NOTES
+    Version 2026.12.15.1 - initial release (Sigma Data Systems INC ToolKit 2.0.11).
+    Requires an elevated PowerShell (or SYSTEM) to see and end other users' processes.
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('Check', 'Install', 'Uninstall', 'Status')]
+    [string]$Mode = 'Check',
+    [string[]]$ProcessName = @('Acrobat'),
+    [double]$WarnGB = 3,
+    [double]$KillGB = 5,
+    [switch]$ReportOnly,
+    [switch]$NoUserMessage,
+    [int]$CommitWarnPct = 85,
+    [int]$IntervalMinutes = 1,
+    [string]$InstallPath = 'C:\ProgramData\SigmaDataSystems\ProcessWatchdog',
+    [string]$TaskName = 'SDSI Process Memory Watchdog',
+    [switch]$RemoveFiles
+)
+
+$ErrorActionPreference = 'Stop'
+# Accept "Acrobat,AcroCEF" as one string (scheduled tasks pass -File arguments as plain text)
+$ProcessName = @($ProcessName | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim().Trim("'").Trim('"') -replace '\.exe$', '' } | Where-Object { $_ })
+$ScriptVersion = '2026.12.15.1'
+$EventSource   = 'SDSI-ProcessWatchdog'
+$LogDir        = Join-Path $InstallPath 'Logs'
+$CsvLog        = Join-Path $LogDir 'ProcessWatchdog.csv'
+$StateFile     = Join-Path $InstallPath 'warned.json'
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Write-Out([string]$Text, [string]$Color = 'Gray') {
+    Write-Host $Text -ForegroundColor $Color
+}
+
+function Ensure-EventSource {
+    try {
+        if (-not [System.Diagnostics.EventLog]::SourceExists($EventSource)) {
+            New-EventLog -LogName Application -Source $EventSource
+        }
+        return $true
+    } catch { return $false }
+}
+
+function Write-WatchdogEvent([int]$Id, [string]$Type, [string]$Message) {
+    if (Ensure-EventSource) {
+        try { Write-EventLog -LogName Application -Source $EventSource -EventId $Id -EntryType $Type -Message $Message } catch { }
+    }
+}
+
+function Write-CsvLog($Row) {
+    if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
+    $Row | Export-Csv -LiteralPath $CsvLog -Append -NoTypeInformation -Encoding UTF8
+    # Keep the log from growing forever: trim to the last 5000 rows when it passes ~5 MB
+    try {
+        if ((Get-Item -LiteralPath $CsvLog).Length -gt 5MB) {
+            $rows = Import-Csv -LiteralPath $CsvLog
+            $rows | Select-Object -Last 5000 | Export-Csv -LiteralPath $CsvLog -NoTypeInformation -Encoding UTF8
+        }
+    } catch { }
+}
+
+function Get-WarnedState {
+    $h = @{}
+    if (Test-Path -LiteralPath $StateFile) {
+        try {
+            $obj = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json
+            foreach ($p in $obj.PSObject.Properties) { $h[$p.Name] = $p.Value }
+        } catch { }
+    }
+    return $h
+}
+
+function Save-WarnedState($h) {
+    try {
+        if (-not (Test-Path -LiteralPath $InstallPath)) { New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null }
+        ([pscustomobject]$h) | ConvertTo-Json -Compress | Set-Content -LiteralPath $StateFile -Encoding UTF8
+    } catch { }
+}
+
+function Send-SessionMessage([int]$SessionId, [string]$Text) {
+    if ($NoUserMessage -or $ReportOnly -or $SessionId -le 0) { return $false }
+    $msgExe = Join-Path $env:SystemRoot 'System32\msg.exe'
+    if (-not (Test-Path -LiteralPath $msgExe)) { $msgExe = Join-Path $env:SystemRoot 'Sysnative\msg.exe' }
+    if (-not (Test-Path -LiteralPath $msgExe)) { return $false }
+    try {
+        & $msgExe $SessionId /TIME:120 $Text 2>$null | Out-Null
+        return $true
+    } catch { return $false }
+}
+
+# ------------------------------------------------------------------ Check
+function Invoke-Check {
+    $hits = 0
+    $now  = Get-Date
+    $os   = Get-CimInstance Win32_OperatingSystem
+    $commitUsedGB  = [math]::Round(($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1MB, 1)
+    $commitLimitGB = [math]::Round($os.TotalVirtualMemorySize / 1MB, 1)
+    $commitPct     = if ($os.TotalVirtualMemorySize) { [math]::Round(100 * ($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / $os.TotalVirtualMemorySize, 0) } else { 0 }
+
+    Write-Out ("Process memory watchdog {0} on {1} - {2}" -f $ScriptVersion, $env:COMPUTERNAME, $now.ToString('yyyy-MM-dd HH:mm:ss')) 'Cyan'
+    Write-Out ("Watching: {0} | warn {1} GB | end {2} GB | system commit {3} / {4} GB ({5}%){6}" -f ($ProcessName -join ', '), $WarnGB, $KillGB, $commitUsedGB, $commitLimitGB, $commitPct, $(if ($ReportOnly) { ' | REPORT ONLY' } else { '' }))
+
+    if ($CommitWarnPct -gt 0 -and $commitPct -ge $CommitWarnPct) {
+        $hits++
+        $top = Get-Process | Sort-Object PagedMemorySize64 -Descending | Select-Object -First 3 |
+               ForEach-Object { '{0} ({1}) {2:N1} GB' -f $_.ProcessName, $_.Id, ($_.PagedMemorySize64 / 1GB) }
+        $text = "High system commit on $env:COMPUTERNAME : $commitUsedGB of $commitLimitGB GB ($commitPct%). Top: $($top -join '; ')"
+        Write-Out "  [!] $text" 'Yellow'
+        Write-WatchdogEvent 4102 'Warning' $text
+        Write-CsvLog ([pscustomobject]@{ Time = $now.ToString('s'); Computer = $env:COMPUTERNAME; Event = 'HighCommit'; Process = ''; PID = ''; User = ''; SessionId = ''; PrivateGB = ''; WorkingSetGB = ''; Started = ''; SystemCommitPct = $commitPct; CommandLine = ($top -join '; ') })
+    }
+
+    $procs = @()
+    try { $procs = @(Get-Process -Name $ProcessName -IncludeUserName -ErrorAction SilentlyContinue) }
+    catch { $procs = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue) }
+
+    $state = Get-WarnedState
+    # forget processes that no longer exist
+    foreach ($k in @($state.Keys)) {
+        $pidPart = ($k -split '\|')[0]
+        if (-not ($procs | Where-Object { "$($_.Id)" -eq $pidPart })) { $state.Remove($k) }
+    }
+
+    if ($procs.Count -eq 0) { Write-Out '  No matching processes running.' 'DarkGray' }
+
+    foreach ($p in $procs) {
+        $privGB = [math]::Round($p.PagedMemorySize64 / 1GB, 2)
+        $wsGB   = [math]::Round($p.WorkingSet64 / 1GB, 2)
+        $user   = if ($p.PSObject.Properties['UserName'] -and $p.UserName) { $p.UserName } else { '?' }
+        $start  = ''
+        try { $start = $p.StartTime.ToString('s') } catch { }
+        $key    = "$($p.Id)|$start"
+        Write-Out ("  {0,-12} PID {1,-6} {2,-28} private {3,6:N2} GB  working set {4,6:N2} GB" -f $p.ProcessName, $p.Id, $user, $privGB, $wsGB)
+
+        $overKill = $KillGB -gt 0 -and $privGB -ge $KillGB
+        $overWarn = $WarnGB -gt 0 -and $privGB -ge $WarnGB
+        if (-not ($overKill -or $overWarn)) { continue }
+
+        $hits++
+        $cmd = ''
+        try { $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)").CommandLine } catch { }
+        $row = [pscustomobject]@{
+            Time = $now.ToString('s'); Computer = $env:COMPUTERNAME; Event = ''; Process = $p.ProcessName; PID = $p.Id
+            User = $user; SessionId = $p.SessionId; PrivateGB = $privGB; WorkingSetGB = $wsGB; Started = $start
+            SystemCommitPct = $commitPct; CommandLine = $cmd
+        }
+        $detail = "$($p.ProcessName) PID $($p.Id) for $user (session $($p.SessionId)) is using $privGB GB private memory. System commit $commitPct%. Command line: $cmd"
+
+        if ($ReportOnly) {
+            $row.Event = if ($overKill) { 'OverKillLimit-ReportOnly' } else { 'OverWarnLimit-ReportOnly' }
+            Write-Out "    [report only] over the $(if ($overKill) { 'end' } else { 'warning' }) limit - nothing changed." 'Yellow'
+            Write-WatchdogEvent 4103 'Warning' "REPORT ONLY - $detail"
+            Write-CsvLog $row
+            continue
+        }
+
+        if ($overKill) {
+            Send-SessionMessage $p.SessionId ("$($p.ProcessName) was using $privGB GB of memory and is being closed to protect the server for everyone. Please save any other work, then reopen it. If this keeps happening with the same file, contact your IT support.") | Out-Null
+            Start-Sleep -Seconds 2
+            try {
+                Stop-Process -Id $p.Id -Force -ErrorAction Stop
+                $row.Event = 'Ended'
+                Write-Out "    [ENDED] over $KillGB GB." 'Red'
+                Write-WatchdogEvent 4101 'Warning' "ENDED - $detail"
+            } catch {
+                $row.Event = "EndFailed: $($_.Exception.Message)"
+                Write-Out "    [!] Could not end it: $($_.Exception.Message)" 'Red'
+                Write-WatchdogEvent 4101 'Error' "COULD NOT END - $detail - $($_.Exception.Message)"
+            }
+            $state.Remove($key)
+            Write-CsvLog $row
+        } elseif (-not $state.ContainsKey($key)) {
+            Send-SessionMessage $p.SessionId ("$($p.ProcessName) is using $privGB GB of memory, which is unusually high. Please save your work and close it. If it reaches $KillGB GB it will be closed automatically to protect the server.") | Out-Null
+            $state[$key] = $now.ToString('s')
+            $row.Event = 'Warned'
+            Write-Out "    [WARNED] over $WarnGB GB." 'Yellow'
+            Write-WatchdogEvent 4100 'Warning' "WARNED - $detail"
+            Write-CsvLog $row
+        } else {
+            Write-Out '    (already warned - still under the end limit)' 'DarkGray'
+        }
+    }
+
+    Save-WarnedState $state
+    if ($hits -gt 0) { return 2 } else { return 0 }
+}
+
+# ------------------------------------------------------------------ Install / Uninstall / Status
+function Invoke-Install {
+    if ($KillGB -le 0 -and $WarnGB -le 0 -and -not $ReportOnly) { throw 'Set -WarnGB and/or -KillGB above 0.' }
+    if (-not (Test-Path -LiteralPath $InstallPath)) { New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null }
+    $target = Join-Path $InstallPath 'Watch-ProcessMemory.ps1'
+    if ($PSCommandPath -and ($PSCommandPath -ne $target)) { Copy-Item -LiteralPath $PSCommandPath -Destination $target -Force }
+    if (-not (Test-Path -LiteralPath $target)) { throw "Could not place the script at $target." }
+    Ensure-EventSource | Out-Null
+
+    $names = ($ProcessName -join ',') -replace '[\s"]', ''
+    $arg = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$target`" -Mode Check -ProcessName $names -WarnGB $WarnGB -KillGB $KillGB -CommitWarnPct $CommitWarnPct -InstallPath `"$InstallPath`""
+    if ($ReportOnly)    { $arg += ' -ReportOnly' }
+    if ($NoUserMessage) { $arg += ' -NoUserMessage' }
+
+    $action   = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument $arg
+    $repeat   = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes) -RepetitionDuration (New-TimeSpan -Days 3650)
+    $boot     = New-ScheduledTaskTrigger -AtStartup
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+                    -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($repeat, $boot) -Settings $settings -Principal $principal `
+        -Description "Sigma Data Systems Inc. - process memory watchdog ($($ProcessName -join ', '); warn $WarnGB GB, end $KillGB GB). Script $ScriptVersion." -Force | Out-Null
+
+    Write-Out "Installed scheduled task '$TaskName' (SYSTEM, every $IntervalMinutes min + at startup)." 'Green'
+    Write-Out "  Script : $target"
+    Write-Out "  Logs   : $CsvLog  and Application event log, source $EventSource (4100 warned / 4101 ended / 4102 high commit / 4103 report-only)"
+    Write-Out "  Command: powershell.exe $arg" 'DarkGray'
+    Write-Out 'Running one check now:' 'Cyan'
+    return (Invoke-Check)
+}
+
+function Invoke-Uninstall {
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+        Write-Out "Removed scheduled task '$TaskName'." 'Green'
+    } else { Write-Out "Scheduled task '$TaskName' not found." 'Yellow' }
+    if ($RemoveFiles -and (Test-Path -LiteralPath $InstallPath)) {
+        Remove-Item -LiteralPath $InstallPath -Recurse -Force
+        Write-Out "Removed $InstallPath (script, state and logs)." 'Green'
+    } elseif (Test-Path -LiteralPath $InstallPath) {
+        Write-Out "Left $InstallPath in place (logs). Add -RemoveFiles to delete it." 'DarkGray'
+    }
+    return 0
+}
+
+function Invoke-Status {
+    $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($t) {
+        $i = Get-ScheduledTaskInfo -TaskName $TaskName
+        Write-Out "Task '$TaskName': $($t.State) | last run $($i.LastRunTime) | last result $($i.LastTaskResult) (0 = clean, 2 = something over a limit) | next $($i.NextRunTime)" 'Cyan'
+        Write-Out "  Command: $($t.Actions[0].Execute) $($t.Actions[0].Arguments)" 'DarkGray'
+    } else { Write-Out "Scheduled task '$TaskName' is not installed." 'Yellow' }
+    if (Test-Path -LiteralPath $CsvLog) {
+        Write-Out "`nLast 15 log entries ($CsvLog):" 'Cyan'
+        Import-Csv -LiteralPath $CsvLog | Select-Object -Last 15 | Format-Table Time, Event, Process, PID, User, PrivateGB, SystemCommitPct -AutoSize | Out-String | Write-Host
+    } else { Write-Out 'No log entries yet.' 'DarkGray' }
+    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = $EventSource; StartTime = (Get-Date).AddDays(-7) } -ErrorAction SilentlyContinue)
+    Write-Out "Watchdog events in the last 7 days: $($ev.Count)"
+    return 0
+}
+
+# ------------------------------------------------------------------ Main
+try {
+    if (-not (Test-IsAdmin)) { Write-Out 'WARNING: not elevated - other users'' processes may be hidden and cannot be ended.' 'Yellow' }
+    switch ($Mode) {
+        'Check'     { $code = Invoke-Check }
+        'Install'   { $code = Invoke-Install }
+        'Uninstall' { $code = Invoke-Uninstall }
+        'Status'    { $code = Invoke-Status }
+    }
+    exit $code
+} catch {
+    Write-Out "ERROR: $($_.Exception.Message)" 'Red'
+    try { Write-WatchdogEvent 4109 'Error' "Watchdog error: $($_.Exception.Message)" } catch { }
+    exit 1
+}
+'@
 #endregion
 
 #region -------------------------------------------------------------- Main
@@ -27851,8 +28231,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCANzEW/hGHZ2yb3
-# 8Y050u7jzB6Miy+UwXEC8FmcHa4UQKCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDAPBmjqV6iSVAm
+# W1TSTLj9SV4ClbiSOJOlEdb/WGff16CCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -27989,33 +28369,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCAkSlXW3G9HG3vrhaQZQkJC7ugPxzLOZr20WnGRqY4RwTANBgkqhkiG9w0BAQEF
-# AASCAgA7loVUfSpSPcWydveYjMt018CM8wl9hOBCxw2gQsMAx3ouVmFatwGeWEwp
-# zx8joZzTVHklASoDEQVw4hhfBilk0lPJ+ShE02E+eB3eSui0OdAhgkonankbVU/N
-# qOo8wsuGIi5bRStWrNG5eOsip77jglqfti7W2ArxjIVTsga5f1DP4WeIhim6XIN8
-# ui6tIbq/2GDaiqxGMo9mfqPFlx/r2GxZ6JiqfoE9556HTLeJXg3XNjOChYj5UBw1
-# xaJLMIgA/aW/qt41oqPOITQ/HiZ/GpfA9mI1fDTB/YjNZxasQAb99dDae2m9Qrn0
-# kEdur7gX/RozX/9MDZIYe9lJgVWDWMQ/h/AUAVSFk6tffhT6qhb7pHu11Q0quw1b
-# mIWwron0Qq3Stm8LXTkEF06RPeed1K0AjplJ3BoLuAZIYlv+ytQ7vH+L6U5nc8rX
-# ljRrHnpPFI1oLNUpPXcqEPL5AGTBk9yI4NTuLDkrLiPn5q6DNfDpL3ADHHqBPfDW
-# JkTQo4ThuYVVUdPT57LIm+j0yvSZMIOerfkbozMRdrn+pAKgU0zc5LMlAiHTLJOg
-# wXmu4l6SBrxO3kT1xtW+ZLT+NctzBJEWSzB3zdrJlY4uureE0NAHECnuf2nghVrR
-# O3HUZSP3fa+yaJiAJLsyoIfwzXbhJH4/WkzkK4z7vvMCSfSWrqGCAyYwggMiBgkq
+# BCCqKk18aV9r+WkrD4PHxfUm1gIOzpnHh1YUtgDourpJZTANBgkqhkiG9w0BAQEF
+# AASCAgBDHE/9kZ0A+sbSTnf0vQADk57mayTEmmJv4Csl3obiQt9t0KEeTy8D/d7N
+# HP8SsWRKbLwqt6he+4B/2h3FoOtPS6jXoCDfPVTlZO0ZjOyALZdrZkIDbo4H3ZH+
+# BE2a2UMKqFq0PtKwXE+eMfpWzhIvYAtBFwFimrqG9iS1CZS5B0b4VwDYDFM6dW6A
+# ds9pmRcDuM/TkH4zFiUKS6MaaORs5+hIAVaNcEJD3VpaKl16Q9O7Xh9CJAG1Oa18
+# foOxmKIu4CNHA8CBc5SD1DGZ6UnChWa+oC0EbreLkyIly0EfC/XhuBJWcJIgcwbj
+# L2fGYKu7IMLG7W0+PmgcWANnHQLciTRPs6/3QDnKMwMmo2mOB6ZzJ4BxheuUykxa
+# JkxL5zhaoTP299cu6NFVdgmy5fxSeeBaEofgZzMJwITkhXWT6sB0EmcGfYoNMBFW
+# cdo1KQc8Af3nSues+ED7C/oWsjXgLAAEACyRIWyt1/CB0zrx+YVCmIO8Ul2NWoSi
+# t1JBNKCQG+bStrKjyZX7NUKErDjcTvbersOwg+gDy4H4mloTcCmGv8JDkfoDtZPE
+# nP+qfyBhE5zewyYpqFBvebr365J5um15lIskpk8Tx5N8EoBwc+oWSgvB1sfkdMjX
+# g2j5IjJsf9tle7D6/Q805Srj0xMU53mGKUGoNNv0CO0gUb/NeaGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMDgxNDMyMTBaMC8GCSqGSIb3DQEJBDEiBCD0aDUx
-# OR/BVCPEAXgvh3ALu02XyWJmAqGCMP4W8xvHJTANBgkqhkiG9w0BAQEFAASCAgBi
-# fZ8tQgucmeOs6HIjw6Eki8My/7FqSy9p5bOGh4DjDqA2Ggn8Vw7HvThTFf02BFXs
-# 7w2WkDRp6prjk/1TOaRiyMYkuCdX8tvCFZrYkTEidey9T7LEMRThL/56OfN+1YMv
-# cfnOXaOGiAkOm+MkbNfkH7JE6SF0biFTNL96cD2PXhAvqn3E946bU+uWyqVdcc7f
-# r3jMsXWw7VzwsFIRpsceEdvGx6IP+2kF0W5Hzhp/bGFKVVXjLcPuc37G4qig61XV
-# wwY1DsDgDOQAbrzRH9Wh6kTtbCmoh2isvKytrjg4wLjHfqy0Eegq5l3ul2i/UFP+
-# SYPxOP70aocsDOLo6vmXEKbfCdMXNzkO9MXPRxSbaH7OLEBP29XXLe+ZoOG6zIi5
-# bPlzFrbfEpWPh1UaW/45iLdZx+/Qd6t3JyFRdL4fiF0O2CB1zlF/jSZcXQ9NxwEV
-# IoM+D1VIojcQPJLp+0t6IgB9eiDT67Yp6TElK4MNmJgJB7PPkjfdOs+UQXNJBY/l
-# HQ3bigpad1DUk1DeNL8pTlFFULH/3wpWY6+DkwpVBSolBG+2y8CY8JXZeTfxsX9C
-# cnZNNJ919fumjoKmv6gSboCZxoGRWgJUo8fhXtZUvjX9df47IU0XAt4uCM0ak46M
-# RDsV/kCgpSxaSp4Q2RKgwVeRJdQqr4fwjezHRXXj8g==
+# CSqGSIb3DQEJBTEPFw0yNjEyMTUxNDAyMTBaMC8GCSqGSIb3DQEJBDEiBCATaGBk
+# NTt08mqhu5DI5QnVRGWwElLrA92QYaVRDLjgPjANBgkqhkiG9w0BAQEFAASCAgB3
+# SWUkaECtbAlzuyHifauXXMlgWhJoesLk90J1jqegFi7oYIt3KntoHuSk0llmz+GI
+# +F89cOfmss2h6XNTVpwQflbPUprLWVZjcSZATFphRbAa4uDxLGs+RPG00zK4Ah37
+# 0DIH6hMv3rDe2nAG0bUm1hP8flc7puGtLJ7QoMYP9sBzUqd6t1NtE6t/Up4Th6E2
+# 6yx5v23JW5uHCwMDhW8CzJndF7p+3X3Z89ukZQ+e9VSYcOAKlVZ/jRTeNP3zWjYK
+# FgjkjVcbie/JTg8zOqnzjB6ZU51NMM6Fgp/JoysOOmmaW2AYjPzCt43H5pldgchV
+# lCjg+z/pMQxeHjWQK2nuF+CIeC305LNYdacF5L1mmcJuYu0Gs77f711/TR7zSh6i
+# CQliflMbqE9XXy5ZuhgKdgux9zwaVlZYmFu32Nsl1EMH1K1WqGG+4PxdONK4kRO8
+# e32o22j85L4YB0AwUCwzokALpmy643tWys6AqXCysg+mr9EOWMxOqyMbk7TVsjs4
+# YijgajOLobYwaI0mkB+TWv/iXR0ajD9QmOoL/UxI7WYD4YYOnWAVJj3qSK+8ZsO9
+# dzkFqcWr1TJLcxguMPhmnqdexFr+x4P8+6rOh0W6zx2i1rbNYrrmsUAaOJXQFHGf
+# OU9W27/FS1DLpsaSy8/ANOphL93AiS85u5cJFglgzg==
 # SIG # End signature block
