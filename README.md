@@ -2,7 +2,7 @@
 
 *Prepared by [Sigma Data Systems Inc.](https://sigmadatainc.com/)*
 
-<!-- AUTO-VERSION -->**Current version: v2.0.11** | 150 options | updated 2026-12-15<!-- /AUTO-VERSION -->
+<!-- AUTO-VERSION -->**Current version: v2.0.11** | 150 options | updated 2026-12-18<!-- /AUTO-VERSION -->
 
 ```
   _____ _____ _____ __  __            _____       _______
@@ -110,7 +110,7 @@ Any option marked `[!]` stops and asks you to **type `YES`** (capitals) before i
 ## All options
 
 <!-- AUTO-OPTIONS:START -->
-<details><summary><b>Quick index of all 150 options</b> (auto-generated from the script, 2026-12-15)</summary>
+<details><summary><b>Quick index of all 150 options</b> (auto-generated from the script, 2026-12-18)</summary>
 
 **A. SYSTEM HEALTH**
 
