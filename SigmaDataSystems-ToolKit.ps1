@@ -43,6 +43,8 @@
     v2.0.9 - Install SentinelOne agent (Install-SentinelOne): skips devices that already have it or run another
              antivirus, checks the installer's SentinelOne signature (and SHA-256 for a download), installs silently
              with the site token (never logged), confirms the agent service is running, never reboots.
+    2026-12-21 - SYSVOL / NETLOGON / DFSR repair (Invoke-SDSISysvolRepair): diagnose every DC + guided fixes;
+             M365 IR: Sigma mailbox compromise check (Invoke-SDSIM365CompromiseCheck), read-only.
     v2.0.8 - Stale domain controller check / cleanup (Remove-StaleDomainController): finds DCs that are gone but
              still listed (no answer + no replication for 30+ days), removes one safely - ntdsutil metadata
              cleanup, site server object, computer account, SYSVOL members, optional DNS records, FSMO seize.
@@ -506,6 +508,21 @@ function Invoke-EntraConnectUpgrade {
     }
     if ($p.Mode -eq 'PostCheck') { $p.StartSync = Read-YesNo 'Run a delta sync and show the result?' $true }
     Invoke-Tool 'Update-EntraConnectSync' $p | Out-Null
+}
+
+function Invoke-SysvolRepair {
+    Write-Title 'SYSVOL / NETLOGON / DFSR replication - diagnose every DC, then guided fixes'
+    Write-Host '  Run on a DC as Domain Admin. Diagnose is read-only and prints the exact fix for what it finds:'
+    Write-Host '  ResetSysvolReady (shares missing, SYSVOL fine), Resume (2213), NonAuthSync (4012 / broken copy on one DC),'
+    Write-Host '  RemoveStaleMember (removed DC still in SYSVOL topology), FrsMigrate (FRS -> DFSR, one step per run).'
+    Write-Host '  Each fix asks for a typed YES and backs up SYSVOL first. Authoritative restores are NOT done by the tool.' -ForegroundColor DarkGray
+    $m = "$(Read-Default 'Mode (Diagnose / ResetSysvolReady / Resume / NonAuthSync / RemoveStaleMember / FrsMigrate)' 'Diagnose')"
+    if ($m -notmatch '^(?i)(Diagnose|ResetSysvolReady|Resume|NonAuthSync|RemoveStaleMember|FrsMigrate)$') { Write-Host '  Unknown mode.' -ForegroundColor Yellow; return }
+    $p = [ordered]@{ Mode = $m; OutRoot = (Get-OutDir 'SysvolRepair') }
+    if ($m -match '^(?i)(ResetSysvolReady|Resume|NonAuthSync)$') { $p.Target = "$(Read-Default 'DC to fix (name from the Diagnose report)' '')"; if (-not $p.Target) { return } }
+    if ($m -match '^(?i)NonAuthSync$') { $p.Source = "$(Read-Default 'Healthy DC to copy from (blank = the one Diagnose picks)' '')" }
+    if ($m -match '^(?i)RemoveStaleMember$') { $p.Member = "$(Read-Default 'Stale SYSVOL member name (from the Diagnose report)' '')"; if (-not $p.Member) { return } }
+    Invoke-Tool 'Invoke-SDSISysvolRepair' $p | Out-Null
 }
 
 function Invoke-StaleDcCleanup {
@@ -4348,6 +4365,7 @@ $Script:Menu = @(
     @{ Test='safe'; Text = 'Azure AD / Entra Connect Sync (ADSync) status + self-heal';                     Action = { Invoke-ADSyncStatus } }
     @{               Text = '[!] Entra Connect Sync upgrade (check / backup + launch wizard / post-check)';  Action = { Invoke-EntraConnectUpgrade } }
     @{ Test='safe'; Text = '[!] Stale domain controller check / cleanup (old DC still listed, repl error 1722)'; Action = { Invoke-StaleDcCleanup } }
+    @{ Test='safe'; Text = '[!] SYSVOL / NETLOGON / DFSR replication - diagnose every DC + guided fixes'; Action = { Invoke-SysvolRepair } }
     @{ Test='safe'; Text = 'Backup / VSS health (VSS writers, shadow storage, WSB, backup agents)';         Action = { Invoke-BackupVssHealth } }
     @{ Test='safe'; Text = 'Folder permissions (ACL) export';                                               Action = { Invoke-AclExport } }
     @{ Test='safe'; Text = 'SharePoint/OneDrive migration - bad names, long paths, QB/Access/PST blockers'; Action = { Invoke-IllegalNameCheck } }
@@ -19060,7 +19078,7 @@ param(
     [string]$JsonOut = ''
 )
 $ErrorActionPreference = 'Stop'
-$Version = '2026.12.21.1'
+$Version = '2026.12.21.2'
 $User = $User.Trim().ToLower()
 $OutDir = if ($JsonOut) { $OutRoot } else { Join-Path $OutRoot (Get-Date -Format 'yyyyMMdd-HHmmss') }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
@@ -19156,6 +19174,7 @@ try {
     $exo = $true
 } catch { Fail "Exchange Online sign-in: $($_.Exception.Message)" }
 Write-Host 'SDSI-STEP: signed in - reading settings'
+function Format-Ip([string]$ip) { $ip = "$ip".Trim(); if ($ip -match '^\[([0-9a-fA-F:.]+)\](:\d+)?$') { return $Matches[1] }; if ($ip -match '^(\d{1,3}(\.\d{1,3}){3}):\d+$') { return $Matches[1] }; $ip }
 function Test-External([string]$addr) { $a = "$addr".ToLower() -replace '^smtp:', ''; if ($a -notmatch '@') { return $false }; $d = $a.Split('@')[-1]; -not ($ourDomains -contains $d) }
 
 # ------------------------------------------------------------------ the user
@@ -19205,6 +19224,8 @@ try {
     $raw = Get-GraphAll ("v1.0/auditLogs/directoryAudits?`$filter=$f&`$top=200") 500
     $DirAudit = @(foreach ($a in $raw) { [pscustomobject]@{ T = "$($a.activityDateTime)"; Act = "$($a.activityDisplayName)"; By = "$(if ($a.initiatedBy.user.userPrincipalName) { $a.initiatedBy.user.userPrincipalName } else { $a.initiatedBy.app.displayName })"; Ip = "$($a.initiatedBy.user.ipAddress)"; Result = "$($a.result)"; Cat = "$($a.category)" } })
     $reg = @($DirAudit | Where-Object { $_.Act -match 'security info|authentication method|StrongAuthentication' -and $_.Act -notmatch 'deleted|removed' })
+    $adm = @($DirAudit | Where-Object { $_.Act -match '^Admin (deleted|registered|updated) security info|Admin.*authentication method' } | Sort-Object { [datetime]$_.T })
+    if ($reg.Count -and $adm.Count -and ([datetime]$adm[0].T) -le ([datetime](@($reg | Sort-Object { [datetime]$_.T })[0].T)).AddMinutes(1)) { Finding 'info' 'MFA' "$($reg.Count) MFA / security-info change(s) after an admin reset of the user's MFA ($(([datetime]$adm[0].T).ToLocalTime().ToString('g')) by $($adm[0].By))" ((@($reg | Select-Object -First 3 | ForEach-Object { "$($_.Act) $(([datetime]$_.T).ToLocalTime().ToString('g'))$(if ($_.Ip) { " from $($_.Ip)" })" })) -join '; '); $reg = @() }
     if ($reg.Count) { Finding 'medium' 'MFA' "$($reg.Count) MFA / security-info change(s)" ((@($reg | Select-Object -First 4 | ForEach-Object { "$($_.Act) $(([datetime]$_.T).ToLocalTime().ToString('g'))$(if ($_.Ip) { " from $($_.Ip)" })" })) -join '; ') }
     $cons = @($DirAudit | Where-Object { $_.Act -match 'Consent to application|Add delegated permission grant|Add app role assignment grant to user' })
     if ($cons.Count) { Finding 'high' 'Apps' "$($cons.Count) app consent(s) by / for this user in the period" ((@($cons | Select-Object -First 4 | ForEach-Object { "$($_.Act) $(([datetime]$_.T).ToLocalTime().ToString('g'))" })) -join '; ') }
@@ -19247,23 +19268,34 @@ if ($exo) {
         if ($Forward.Addr) { Finding 'medium' 'Forwarding' "Mailbox forwards to $($Forward.Addr) (internal / contact)" '' }
     } catch { Fail "mailbox: $($_.Exception.Message)" }
     try {
-        $kw = '(?i)invoice|payment|wire|ach|bank|remit|paypal|venmo|zelle|w-?2|payroll|direct deposit|password|security|alert|verify|phish|hack|compromis|spam|unusual|sign.?in|docusign|sharepoint|onedrive'
+        $kw = '(?i)\b(invoice|payment|wire|ach|bank|remit|paypal|venmo|zelle|w-?2|payroll|direct deposit|password|security|alert|verify|phish|hack(ed)?|compromis\w*|spam|unusual|sign.?in|docusign|sharepoint|onedrive|mfa|verification)\b'
+        $notice = '(?i)quarantine@messaging\.microsoft\.com|@(accountprotection|account|accounts|security)\.microsoft\.com|microsoft-noreply|no-?reply@(email\.)?microsoft|msonlineservicesteam|o365mc@microsoft|@sigmadatainc\.com|@augmentt|@blumira|helpdesk|it-?support|security|alert'
+        $seen = @{}; $senderBlocks = 0; $senderBlockOff = 0
         foreach ($r in @(Get-InboxRule -Mailbox $User -IncludeHidden -ErrorAction Stop)) {
             if ("$($r.Name)" -match '^Junk E-mail Rule$|^Microsoft\.Exchange\.OOF') { continue }
             $acts = @(); $sev = ''; $why = @()
             $fw = @(@($r.ForwardTo) + @($r.RedirectTo) + @($r.ForwardAsAttachmentTo) | Where-Object { $_ } | ForEach-Object { "$_" })
+            $from = @(@($r.From) + @($r.FromAddressContainsWords) + @($r.SenderAddressContainsWords) | Where-Object { $_ } | ForEach-Object { "$_" })
+            $words = @(@($r.SubjectContainsWords) + @($r.SubjectOrBodyContainsWords) + @($r.BodyContainsWords) | Where-Object { $_ } | ForEach-Object { "$_" })
+            $hides = [bool]($r.DeleteMessage -or $r.SoftDeleteMessage -or ("$($r.MoveToFolder)" -match '(?i)RSS|Conversation History|Archive|Deleted Items|Junk|Notes|Sync Issues|Clutter'))
             if ($fw.Count) { $acts += "forward/redirect to $($fw -join ', ')"; $ext = @($fw | Where-Object { "$_" -match '(?i)SMTP:([^\]\s"]+)' -and (Test-External $Matches[1]) }); if ($ext.Count) { $sev = 'high'; $why += 'forwards outside the company' } else { $sev = 'medium'; $why += 'forwards mail' } }
-            if ($r.DeleteMessage) { $acts += 'delete'; if (-not $sev) { $sev = 'medium' }; $why += 'deletes mail' }
-            if ($r.SoftDeleteMessage) { $acts += 'soft-delete'; if (-not $sev) { $sev = 'medium' } }
-            if ("$($r.MoveToFolder)") { $acts += "move to $($r.MoveToFolder)"; if ("$($r.MoveToFolder)" -match '(?i)RSS|Conversation History|Archive|Deleted Items|Junk|Notes|Sync Issues|Clutter') { if (-not $sev) { $sev = 'medium' }; $why += "moves to $($r.MoveToFolder)" } }
-            if ($r.MarkAsRead) { $acts += 'mark as read' }
-            $cond = @(); foreach ($p in 'SubjectContainsWords', 'SubjectOrBodyContainsWords', 'BodyContainsWords', 'From', 'FromAddressContainsWords', 'SenderAddressContainsWords') { $v = @($r.$p | Where-Object { $_ }); if ($v.Count) { $cond += "$p=" + ($v -join '|') } }
+            if ($r.DeleteMessage) { $acts += 'delete' }; if ($r.SoftDeleteMessage) { $acts += 'soft-delete' }; if ("$($r.MoveToFolder)") { $acts += "move to $($r.MoveToFolder)" }; if ($r.MarkAsRead) { $acts += 'mark as read' }
+            $cond = @(); foreach ($p in 'SubjectContainsWords', 'SubjectOrBodyContainsWords', 'BodyContainsWords', 'From', 'FromAddressContainsWords', 'SenderAddressContainsWords', 'SentTo') { $v = @($r.$p | Where-Object { $_ }); if ($v.Count) { $cond += "$p=" + ($v -join '|') } }
             $ctext = $cond -join '; '
-            if ($ctext -match $kw -and ($r.DeleteMessage -or $r.SoftDeleteMessage -or "$($r.MoveToFolder)" -or $r.MarkAsRead)) { $sev = 'high'; $why += 'hides mail about payments / security / sign-ins' }
+            if ($hides -and -not $fw.Count) {
+                if (($from -join ' ') -match $notice) { $sev = 'medium'; $why += 'hides Microsoft quarantine / security / IT notices' }
+                elseif (($words -join ' ') -match $kw) { $sev = 'high'; $why += 'hides mail about payments / security / sign-ins' }
+                elseif ($from.Count -and -not $words.Count) { $why += 'deletes mail from one sender (user''s own clean-up rule)'; if ($r.Enabled) { $senderBlocks++ } else { $senderBlockOff++ } }
+                elseif (-not $cond.Count -or "$($r.SentTo)") { $sev = 'medium'; $why += $(if (-not $cond.Count) { 'deletes / hides ALL incoming mail' } else { 'deletes mail sent to a list / address' }) }
+                else { $sev = 'medium'; $why += 'deletes / hides mail' }
+            }
             if ("$($r.Name)" -match '^[\W_]{1,4}$|^.{1,2}$') { if ($sev -ne 'high') { $sev = 'medium' }; $why += 'odd rule name' }
+            if (-not $r.Enabled -and $sev) { $sev = @{ high = 'medium'; medium = 'info' }[$sev]; $why += 'rule is disabled' }
+            $key = "$($r.Name)|$ctext|$($acts -join ';')"; if ($seen.ContainsKey($key)) { continue }; $seen[$key] = 1
             $Rules += [pscustomobject]@{ Name = "$($r.Name)"; Enabled = [bool]$r.Enabled; Actions = ($acts -join '; '); Conditions = $ctext; Flag = $sev; Why = ($why -join ', ') }
             if ($sev) { Finding $sev 'Inbox rules' "Rule '$($r.Name)': $($why -join ', ')" "$(if ($r.Enabled) { 'enabled' } else { 'disabled' }) - $($acts -join '; ')$(if ($ctext) { " - when $ctext" })" }
         }
+        if ($senderBlocks + $senderBlockOff) { Finding 'info' 'Inbox rules' "$senderBlocks rule(s) that delete mail from one specific sender$(if ($senderBlockOff) { " (+$senderBlockOff disabled)" })" 'Usually the user''s own clean-up ("Always move messages from ... to Deleted Items") - listed under Inbox rules; check any you don''t recognize.' }
     } catch { Fail "inbox rules: $($_.Exception.Message)" }
     try {
         foreach ($p in @(Get-MailboxPermission -Identity $User -ErrorAction Stop | Where-Object { -not $_.IsInherited -and "$($_.User)" -notmatch '^NT AUTHORITY|^S-1-5|SELF$' })) { $Perms += [pscustomobject]@{ Who = "$($p.User)"; Rights = ($p.AccessRights -join ', ') } }
@@ -19305,15 +19337,15 @@ if ($exo) {
         for ($i = 0; $i -lt 10; $i++) { $pg = @(Search-UnifiedAuditLog -StartDate $since.ToLocalTime() -EndDate (Get-Date) -UserIds $User -SessionId $sid -SessionCommand ReturnLargeSet -ResultSize 5000 -ErrorAction Stop); foreach ($x in $pg) { $recs.Add($x) }; if ($pg.Count -lt 5000) { break } }
         $AuditOut.Total = $recs.Count
         $parsed = @(foreach ($r in $recs) { $d = $null; try { $d = "$($r.AuditData)" | ConvertFrom-Json } catch { }
-            [pscustomobject]@{ T = "$($r.CreationDate)"; Op = "$($r.Operations)"; Ip = "$(if ($d) { ("$($d.ClientIP)$($d.ClientIPAddress)" -replace '^\[|\]:\d+$|:\d+$', '') })"; D = $d } })
+            [pscustomobject]@{ T = "$($r.CreationDate)"; Op = "$($r.Operations)"; Ip = (Format-Ip $(if ($d) { if ("$($d.ClientIP)") { "$($d.ClientIP)" } else { "$($d.ClientIPAddress)" } })); D = $d } })
         $AuditOut.Ops = @($parsed | Group-Object Op | Sort-Object Count -Descending | Select-Object -First 15 | ForEach-Object { [ordered]@{ Op = $_.Name; N = $_.Count } })
         $AuditOut.Ips = @($parsed | Where-Object { $_.Ip -and $_.Ip -ne '<null>' } | Group-Object Ip | Sort-Object Count -Descending | Select-Object -First 15 | ForEach-Object { [ordered]@{ Ip = $_.Name; N = $_.Count; Last = "$(@($_.Group | Sort-Object { [datetime]$_.T } -Descending)[0].T)" } })
-        $notable = @($parsed | Where-Object { $_.Op -match '^(New-InboxRule|Set-InboxRule|UpdateInboxRules|Set-Mailbox|Add-MailboxPermission|Add-RecipientPermission|Set-OwaMailboxPolicy|New-TransportRule|Set-MailboxJunkEmailConfiguration|HardDelete|AddFolderPermissions|Consent to application|Add OAuth2PermissionGrant)$' })
+        $notable = @($parsed | Where-Object { $_.Op -match '^(New-InboxRule|Set-InboxRule|UpdateInboxRules|Set-Mailbox|Add-MailboxPermission|Add-RecipientPermission|Set-OwaMailboxPolicy|New-TransportRule|Set-MailboxJunkEmailConfiguration|AddFolderPermissions|Consent to application|Add OAuth2PermissionGrant)$' })
         $AuditOut.Notable = @($notable | Sort-Object { [datetime]$_.T } -Descending | Select-Object -First 25 | ForEach-Object { $p = ''; try { $p = (@($_.D.Parameters | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join '; ') } catch { }; [ordered]@{ T = $_.T; Op = $_.Op; Ip = $_.Ip; Detail = $(if ($p.Length -gt 300) { $p.Substring(0, 300) + '...' } else { $p }) } })
         $ruleOps = @($notable | Where-Object { $_.Op -match 'InboxRule' }); if ($ruleOps.Count) { Finding 'medium' 'Audit log' "$($ruleOps.Count) inbox rule change(s) in the period" ((@($ruleOps | Select-Object -First 3 | ForEach-Object { "$($_.Op) $(([datetime]$_.T).ToString('g')) from $($_.Ip)" })) -join '; ') }
         $fwdOps = @($notable | Where-Object { $_.Op -eq 'Set-Mailbox' -and "$(@($_.D.Parameters | ForEach-Object { $_.Name }) -join ' ')" -match 'Forwarding' }); if ($fwdOps.Count) { Finding 'high' 'Audit log' "Mailbox forwarding changed $($fwdOps.Count)x in the period" ((@($fwdOps | Select-Object -First 2 | ForEach-Object { "$(([datetime]$_.T).ToString('g')) from $($_.Ip)" })) -join '; ') }
         $permOps = @($notable | Where-Object { $_.Op -match 'Permission' }); if ($permOps.Count) { Finding 'medium' 'Audit log' "$($permOps.Count) mailbox permission change(s)" '' }
-        $hd = @($parsed | Where-Object { $_.Op -match 'HardDelete|SoftDelete|MoveToDeletedItems' }).Count; if ($hd -ge 200) { Finding 'medium' 'Audit log' "$hd mail deletions (mass delete?)" '' }
+        $hd = @($parsed | Where-Object { $_.Op -match '^(HardDelete|SoftDelete)$' }).Count; if ($hd -ge 200) { Finding 'medium' 'Audit log' "$hd permanent / soft mail deletions (mass delete?)" 'Moves to Deleted Items are not counted.' }
         $dl = @($parsed | Where-Object { $_.Op -match 'FileDownloaded|FileSyncDownloadedFull' }).Count; if ($dl -ge 300) { Finding 'medium' 'Audit log' "$dl file downloads from OneDrive / SharePoint" '' }
         if ($SignInSrc -eq 'audit') {
             $auditSignIns = @($parsed | Where-Object { $_.Op -in 'UserLoggedIn', 'UserLoginFailed' } | ForEach-Object { [pscustomobject]@{ T = $_.T; Ip = $_.Ip; Country = ''; City = ''; State = ''; App = "$($_.D.ApplicationId)"; Client = "$($_.D.ExtendedProperties | Where-Object { $_.Name -eq 'UserAgent' } | Select-Object -ExpandProperty Value -First 1)"; Ok = ($_.Op -eq 'UserLoggedIn'); Err = "$($_.D.LogonError)"; Risk = ''; Os = ''; Browser = ''; Ca = '' } })
@@ -19325,6 +19357,17 @@ if ($exo) {
     } catch { Fail "unified audit log: $($_.Exception.Message) (is auditing on? Tier 1 baseline E1)" }
 }
 
+function Get-CollapsedSignIns($list, [int]$max) {   # same minute + IP + app + result -> one row with a count (Teams makes dozens at once)
+    $rows = New-Object System.Collections.Generic.List[object]; $last = $null
+    foreach ($x in @($list | Sort-Object { try { [datetime]$_.T } catch { [datetime]::MinValue } } -Descending)) {
+        $min = try { ([datetime]$x.T).ToString('yyyyMMddHHmm') } catch { "$($x.T)" }
+        $k = "$min|$($x.Ip)|$($x.App)|$([bool]$x.Ok)|$($x.Err)"
+        if ($last -and $last.K -eq $k) { $last.N++; continue }
+        if ($rows.Count -ge $max) { break }
+        $last = [ordered]@{ K = $k; T = $x.T; Ip = $x.Ip; Loc = (@($x.City, $x.State, $x.Country) | Where-Object { $_ }) -join ', '; App = $x.App; Client = $x.Client; Ok = [bool]$x.Ok; Err = $x.Err; N = 1 }; $rows.Add($last)
+    }
+    , $rows.ToArray()
+}
 # ------------------------------------------------------------------ verdict
 $hi = @($Find | Where-Object { $_.Sev -eq 'high' }).Count; $md = @($Find | Where-Object { $_.Sev -eq 'medium' }).Count
 $score = 3 * $hi + $md
@@ -19339,7 +19382,7 @@ if ($JsonOut) {
         User = $UserInfo; Verdict = $Verdict; VerdictText = $vText; High = $hi; Medium = $md
         Findings = @($Find | Sort-Object { $sevOrder[$_.Sev] } | ForEach-Object { [ordered]@{ Sev = $_.Sev; Area = $_.Area; Title = $_.Title; Detail = $_.Detail } })
         SignInSrc = $SignInSrc; SignInCount = @($SignIns).Count; SignInOk = @($SignIns | Where-Object Ok).Count
-        SignIns = @($SignIns | Sort-Object { try { [datetime]$_.T } catch { [datetime]::MinValue } } -Descending | Select-Object -First 80 | ForEach-Object { [ordered]@{ T = $_.T; Ip = $_.Ip; Loc = (@($_.City, $_.State, $_.Country) | Where-Object { $_ }) -join ', '; App = $_.App; Client = $_.Client; Ok = [bool]$_.Ok; Err = $_.Err } })
+        SignIns = (Get-CollapsedSignIns $SignIns 80)
         Countries = @(@($SignIns | Where-Object { $_.Ok -and $_.Country }) | Group-Object Country | Sort-Object Count -Descending | ForEach-Object { [ordered]@{ C = $_.Name; N = $_.Count } })
         Rules = @($Rules | ForEach-Object { [ordered]@{ Name = $_.Name; Enabled = $_.Enabled; Actions = $_.Actions; Conditions = $_.Conditions; Flag = $_.Flag; Why = $_.Why } })
         Forward = $Forward; Perms = @($Perms | ForEach-Object { [ordered]@{ Who = $_.Who; Rights = $_.Rights } })
@@ -27458,6 +27501,374 @@ Say "Installer started. Backup + logs: $dir" 'Green'
 exit 0
 '@
 
+# ======================= Invoke-SDSISysvolRepair.ps1 =======================
+$Script:Payloads['Invoke-SDSISysvolRepair'] = @'
+<#
+.SYNOPSIS
+    Sigma Data Systems - SYSVOL / NETLOGON / DFSR replication: diagnose every DC in the domain, then guided fixes.
+
+.DESCRIPTION
+    Prepared by Sigma Data Systems Inc.
+
+    Run on a domain controller as a Domain Admin (Windows PowerShell 5.1, ActiveDirectory module). The other DCs are
+    read through PowerShell remoting (WinRM); a DC that can't be reached is reported, not guessed.
+    Universal - nothing client-specific is in the script; output folders have generic names.
+
+    -Mode Diagnose (default, READ-ONLY) - for every DC:
+        SYSVOL / NETLOGON shared, SysvolReady, DFSR (or FRS) service, DFSR state of "SYSVOL Share", key events of the last
+        30 days (2212/2213 dirty shutdown, 4012 stopped after the offline limit, 4614/4604 initial sync, 4114/4602, 5002/5008/5014,
+        FRS 13508/13568 journal wrap), "Multiple volumes share the same volume serial" in the DFSR debug log (backup VHDX mounted),
+        duplicate volume serial numbers, MaxOfflineTimeInDays, GPO folders in SYSVOL vs. the GPOs in AD, dcdiag NetLogons /
+        SysVolCheck / DFSREvent / Advertising.
+        Domain: dfsrmig global state (FRS / DFSR), SYSVOL topology members that are no longer DCs, repadmin /replsummary.
+        Then names the problem(s) and the matching fix below (the exact command line to run).
+
+    Fixes - each one only when you run it, after a typed YES (or -Force), with a SYSVOL backup first where files can change:
+        -Mode ResetSysvolReady   -Target <DC>   SYSVOL replicated fine (state 4, GPO folders present) but SYSVOL / NETLOGON not
+                                                shared: sets SysvolReady = 1 and restarts Netlogon on that DC.
+        -Mode Resume             -Target <DC>   event 2213 (replication paused after a dirty shutdown): resumes the volume
+                                                (DfsrVolumeConfig.ResumeReplication) and waits for event 2214.
+        -Mode NonAuthSync        -Target <DC>   [-Source <DC>]  4012 / broken copy on ONE DC while another DC is healthy: backs up
+                                                the target's SYSVOL, disables its SYSVOL subscription (4114), re-enables it and waits
+                                                for the fresh copy from the healthy DC (4614 -> 4604). Refused if no healthy DC with
+                                                all GPO folders exists, or if the target is the only DC.
+        -Mode RemoveStaleMember  -Member <name> SYSVOL topology member of a DC that no longer exists: SYSVOL backup, then removes
+                                                that member object (refused if <name> is still a domain controller).
+        -Mode FrsMigrate         [-State 1|2|3] SYSVOL still on FRS: moves the FRS -> DFSR migration ONE step (Prepared, Redirected,
+                                                Eliminated) and waits until every DC reports that state. 3 (Eliminated) cannot be undone.
+    NOT done by this script: authoritative SYSVOL restore (making one DC the master copy) - that stays a manual, reviewed step;
+    Diagnose prints the steps when it is the only way. Nothing is ever synced when SYSVOL is missing GPO files on every DC -
+    the files have to come back from a backup or a workstation's cached copy first.
+
+    Output: C:\temp\SysvolRepair\<date-time>\ report.txt, findings.csv, log.txt (+ SYSVOL backups before a fix).
+
+.PARAMETER Mode     Diagnose | ResetSysvolReady | Resume | NonAuthSync | RemoveStaleMember | FrsMigrate
+.PARAMETER Target   The DC to fix (ResetSysvolReady, Resume, NonAuthSync).
+.PARAMETER Source   NonAuthSync: the healthy DC to check against (default: picked by Diagnose).
+.PARAMETER Member   RemoveStaleMember: name of the DC object in the SYSVOL topology.
+.PARAMETER State    FrsMigrate: target global state 1 / 2 / 3 (default: the next one).
+.PARAMETER Days     Event look-back for Diagnose (default 30).
+.PARAMETER WaitMinutes  How long a fix waits for its confirming event (default 20).
+.PARAMETER Force    No typed YES.
+.PARAMETER OutRoot  Output folder root (default C:\temp\SysvolRepair).
+
+.EXAMPLE
+    .\Invoke-SDSISysvolRepair.ps1                                    # diagnose, changes nothing
+.EXAMPLE
+    .\Invoke-SDSISysvolRepair.ps1 -Mode NonAuthSync -Target DC2
+.EXAMPLE
+    .\Invoke-SDSISysvolRepair.ps1 -Mode FrsMigrate                    # next FRS -> DFSR step
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('Diagnose', 'ResetSysvolReady', 'Resume', 'NonAuthSync', 'RemoveStaleMember', 'FrsMigrate')][string]$Mode = 'Diagnose',
+    [string]$Target = '',
+    [string]$Source = '',
+    [string]$Member = '',
+    [ValidateRange(0, 3)][int]$State = 0,
+    [ValidateRange(1, 90)][int]$Days = 30,
+    [ValidateRange(2, 120)][int]$WaitMinutes = 20,
+    [switch]$Force,
+    [string]$OutRoot = 'C:\temp\SysvolRepair'
+)
+$ErrorActionPreference = 'Stop'
+$Version = '2026.12.21.1'
+$Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$OutDir = Join-Path $OutRoot $Stamp; New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+$LogFile = Join-Path $OutDir 'log.txt'
+function Log([string]$m, [string]$c = 'Gray') { $l = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; Write-Host $l -ForegroundColor $c; Add-Content -LiteralPath $LogFile -Value $l }
+function Step([string]$m) { Log "== $m" 'Cyan' }
+function Confirm-Yes([string]$what) {
+    if ($Force) { Log "-Force: $what" 'Yellow'; return }
+    Write-Host ''; Write-Host $what -ForegroundColor Yellow
+    if ((Read-Host 'Type YES to go ahead') -cne 'YES') { Log 'Cancelled - nothing changed.' 'Yellow'; exit 1 }
+}
+Log "Invoke-SDSISysvolRepair $Version - Mode $Mode - output $OutDir" 'Cyan'
+try { Import-Module ActiveDirectory -ErrorAction Stop } catch { Log 'The ActiveDirectory PowerShell module is missing - run this on a domain controller (or install RSAT AD tools).' 'Red'; exit 2 }
+
+$Dom = Get-ADDomain; $DomDN = "$($Dom.DistinguishedName)"; $DomDns = "$($Dom.DNSRoot)"; $Pdc = "$($Dom.PDCEmulator)".Split('.')[0]
+$DCs = @(Get-ADDomainController -Filter * | Sort-Object Name)
+$DcNames = @($DCs | ForEach-Object { "$($_.Name)" })
+$Me = $env:COMPUTERNAME
+Log "Domain $DomDns - $($DCs.Count) DC(s): $($DcNames -join ', ') - PDC $Pdc" 'Cyan'
+
+# ------------------------------------------------------------------ collect one DC (runs locally or through WinRM)
+$Collect = {
+    param([int]$Days, [string]$DomDns)
+    $o = [ordered]@{ Name = $env:COMPUTERNAME; Ok = $true; Err = ''; Os = ''; Shares = @(); SysvolPath = ''; SysvolReady = $null; Dfsr = ''; Ntfrs = ''; Netlogon = ''
+        RfState = $null; MaxOffline = $null; Events = @(); Last = @{}; DupSerial = @(); DebugSerial = $false; PolicyFolders = @(); PolicyFiles = 0; Scripts = 0; Dcdiag = @(); Resume2213 = '' }
+    try { $o.Os = "$((Get-CimInstance Win32_OperatingSystem).Caption)" } catch { }
+    try { $o.Shares = @(Get-SmbShare -ErrorAction Stop | Where-Object { $_.Name -in 'SYSVOL', 'NETLOGON' } | ForEach-Object { "$($_.Name)=$($_.Path)" }) } catch { $o.Shares = @((net share) -match '^(SYSVOL|NETLOGON)\s' | ForEach-Object { ($_ -replace '\s+', '=' ).Split('=')[0] + '=' }) }
+    $np = 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters'
+    try { $pp = Get-ItemProperty $np -ErrorAction Stop; $o.SysvolReady = $pp.SysvolReady; $o.SysvolPath = "$($pp.SysVol)" } catch { }
+    foreach ($s in 'DFSR', 'NtFrs', 'Netlogon') { try { $o[$(if ($s -eq 'NtFrs') { 'Ntfrs' } else { $s })] = "$((Get-Service $s -ErrorAction Stop).Status)" } catch { $o[$(if ($s -eq 'NtFrs') { 'Ntfrs' } else { $s })] = 'missing' } }
+    try { $rf = Get-CimInstance -Namespace root\microsoftdfs -ClassName DfsrReplicatedFolderInfo -ErrorAction Stop | Where-Object { $_.ReplicatedFolderName -eq 'SYSVOL Share' } | Select-Object -First 1; if ($rf) { $o.RfState = [int]$rf.State } } catch { }
+    try { $mc = Get-CimInstance -Namespace root\microsoftdfs -ClassName DfsrMachineConfig -ErrorAction Stop; $o.MaxOffline = [int]$mc.MaxOfflineTimeInDays } catch { }
+    $since = (Get-Date).AddDays(-$Days)
+    foreach ($lg in @(@{ L = 'DFS Replication'; I = @(2212, 2213, 2214, 4012, 4114, 4602, 4604, 4614, 5002, 5008, 5014, 2104, 2004) }, @{ L = 'File Replication Service'; I = @(13508, 13509, 13568, 13559) })) {
+        try { foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = $lg.L; Id = $lg.I; StartTime = $since } -MaxEvents 2000 -ErrorAction Stop)) {
+                $k = "$($e.Id)"; if (-not $o.Last.Contains($k)) { $o.Last[$k] = $e.TimeCreated.ToString('s'); $o.Events += [ordered]@{ Id = $e.Id; N = 0; Last = $e.TimeCreated.ToString('s') } }
+                ($o.Events | Where-Object { $_.Id -eq $e.Id } | Select-Object -First 1).N++
+                if ($e.Id -eq 2213 -and -not $o.Resume2213) { if ("$($e.Message)" -match '(?i)volumeGuid="?([0-9A-F-]{36})') { $o.Resume2213 = $Matches[1] } elseif ("$($e.Message)" -match '(?i)\{?([0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12})\}?') { $o.Resume2213 = $Matches[1] } }
+            } } catch { }
+    }
+    try { $vs = @(Get-CimInstance Win32_Volume -ErrorAction Stop | Where-Object { $_.SerialNumber }); $o.DupSerial = @($vs | Group-Object SerialNumber | Where-Object Count -gt 1 | ForEach-Object { "$('{0:X8}' -f [uint32]$_.Name): " + ((@($_.Group | ForEach-Object { if ($_.DriveLetter) { $_.DriveLetter } else { $_.DeviceID } })) -join ', ') }) } catch { }
+    try { $dl = Get-ChildItem "$env:SystemRoot\debug\DFSR*.log" -ErrorAction Stop | Sort-Object LastWriteTime -Descending | Select-Object -First 2; foreach ($f in $dl) { if (Select-String -LiteralPath $f.FullName -Pattern 'same volume serial' -SimpleMatch -Quiet) { $o.DebugSerial = $true } } } catch { }
+    $dom = if ($o.SysvolPath) { Join-Path (Split-Path $o.SysvolPath -Parent) "domain" } else { "$env:SystemRoot\SYSVOL\domain" }
+    if (-not (Test-Path -LiteralPath $dom) -and (Test-Path "$env:SystemRoot\SYSVOL_DFSR\domain")) { $dom = "$env:SystemRoot\SYSVOL_DFSR\domain" }
+    $o.SysvolPath = $dom
+    try { $o.PolicyFolders = @(Get-ChildItem -LiteralPath (Join-Path $dom 'Policies') -Directory -ErrorAction Stop | Where-Object { $_.Name -match '^\{[0-9A-Fa-f-]{36}\}$' } | ForEach-Object { $_.Name.ToUpper() }) } catch { }
+    try { $o.PolicyFiles = @(Get-ChildItem -LiteralPath (Join-Path $dom 'Policies') -Recurse -File -ErrorAction Stop).Count } catch { }
+    try { $o.Scripts = @(Get-ChildItem -LiteralPath (Join-Path $dom 'scripts') -Recurse -File -ErrorAction Stop).Count } catch { }
+    try { $dd = (dcdiag /test:NetLogons /test:SysVolCheck /test:DFSREvent /test:Advertising /q 2>&1 | Out-String); $o.Dcdiag = @(([regex]::Matches($dd, 'failed test (\w+)')) | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique) } catch { }
+    [pscustomobject]$o
+}
+function Get-DcData([string]$dc) {
+    try {
+        if ($dc -ieq $Me) { $r = & $Collect $Days $DomDns }
+        else { $r = Invoke-Command -ComputerName $dc -ScriptBlock $Collect -ArgumentList $Days, $DomDns -ErrorAction Stop }
+        $r
+    } catch { [pscustomobject]@{ Name = $dc; Ok = $false; Err = "$($_.Exception.Message)" } }
+}
+
+# ------------------------------------------------------------------ domain-level facts
+function Get-DomainFacts {
+    $f = [ordered]@{ Global = ''; Mode = ''; Members = @(); Stale = @(); Gpos = @(); Repl = ''; ReplFails = 0 }
+    try { $g = (dfsrmig /getglobalstate 2>&1 | Out-String); $f.Global = ($g -split "`r?`n" | Where-Object { $_ -match 'state' } | Select-Object -First 1).Trim()
+        $f.Mode = if ($g -match "'Eliminated'") { 'DFSR' } elseif ($g -match "'Start'|has not been initialized|not been initialized") { 'FRS' } elseif ($g -match "'(Prepared|Redirected)'") { 'Migrating' } else { 'Unknown' } } catch { $f.Mode = 'Unknown' }
+    if ($f.Mode -ne 'FRS') {
+        try { $f.Members = @(Get-ADObject -SearchBase "CN=Topology,CN=Domain System Volume,CN=DFSR-GlobalSettings,CN=System,$DomDN" -Filter "objectClass -eq 'msDFSR-Member'" -Properties 'msDFSR-ComputerReference' | ForEach-Object { [pscustomobject]@{ Name = "$($_.Name)"; DN = "$($_.DistinguishedName)"; Computer = "$($_.'msDFSR-ComputerReference')" } }) } catch { }
+    } else {
+        try { $f.Members = @(Get-ADObject -SearchBase "CN=Domain System Volume (SYSVOL share),CN=File Replication Service,CN=System,$DomDN" -Filter "objectClass -eq 'nTFRSMember'" -Properties frsComputerReference | ForEach-Object { [pscustomobject]@{ Name = "$($_.Name)"; DN = "$($_.DistinguishedName)"; Computer = "$($_.frsComputerReference)" } }) } catch { }
+    }
+    $dcDNs = @($DCs | ForEach-Object { "$($_.ComputerObjectDN)" })
+    $f.Stale = @($f.Members | Where-Object { $DcNames -notcontains $_.Name -and -not ($_.Computer -and $dcDNs -contains "$($_.Computer)") })
+    try { Import-Module GroupPolicy -ErrorAction Stop; $f.Gpos = @(Get-GPO -All | ForEach-Object { [pscustomobject]@{ Id = ('{' + "$($_.Id)".ToUpper() + '}'); Name = "$($_.DisplayName)"; Ver = [int]$_.Computer.DSVersion + [int]$_.User.DSVersion; Modified = $_.ModificationTime } }) }
+    catch { try { $f.Gpos = @(Get-ADObject -SearchBase "CN=Policies,CN=System,$DomDN" -SearchScope OneLevel -Filter "objectClass -eq 'groupPolicyContainer'" -Properties displayName, versionNumber, whenChanged | ForEach-Object { [pscustomobject]@{ Id = "$($_.Name)".ToUpper(); Name = "$($_.displayName)"; Ver = [int]$_.versionNumber; Modified = $_.whenChanged } }) } catch { } }
+    try { $f.Repl = (repadmin /replsummary 2>&1 | Out-String); $f.ReplFails = @([regex]::Matches($f.Repl, '(?m)^\s+\S+\s+\S.*?\s(\d+)\s*/\s*\d+\s+\d+') | Where-Object { [int]$_.Groups[1].Value -gt 0 }).Count } catch { }
+    [pscustomobject]$f
+}
+
+# ------------------------------------------------------------------ analysis (pure - works on the collected data)
+function Get-Analysis($D, $F) {
+    $out = New-Object System.Collections.Generic.List[object]
+    function Add-F([string]$sev, [string]$dc, [string]$what, [string]$fix) { $out.Add([pscustomobject]@{ Sev = $sev; DC = $dc; Finding = $what; Fix = $fix }) }
+    $gpoIds = @($F.Gpos | ForEach-Object { $_.Id }); $gpoN = $gpoIds.Count
+    $ok = @($D | Where-Object { $_.Ok })
+    foreach ($x in @($D | Where-Object { -not $_.Ok })) { Add-F 'high' $x.Name "Could not be read ($($x.Err))" "Check WinRM / firewall on $($x.Name) and run the script on that DC itself." }
+    $script = "$PSCommandPath"; if (-not $script) { $script = '.\Invoke-SDSISysvolRepair.ps1' }
+    $cmd = { param($m) "& '$script' $m" }
+    # completeness of each DC's SYSVOL copy
+    foreach ($x in $ok) { $miss = @($gpoIds | Where-Object { @($x.PolicyFolders) -notcontains $_ }); $x | Add-Member -NotePropertyName Missing -NotePropertyValue $miss -Force; $x | Add-Member -NotePropertyName Healthy -NotePropertyValue $false -Force }
+    $emptyAll = $ok.Count -and $gpoN -and -not @($ok | Where-Object { @($_.Missing).Count -lt $gpoN -and $_.PolicyFiles -gt 0 }).Count
+    if ($emptyAll) { Add-F 'high' '(all DCs)' "SYSVOL has no GPO files on any DC ($gpoN GPOs in AD) - Group Policy settings are not applying anywhere" 'DO NOT run any SYSVOL sync. Restore the Policies folders from a backup (Cove, file level) or from a workstation''s cached copy (C:\Windows\System32\GroupPolicy\DataStore\0\sysvol), onto ONE DC, then let it replicate.' }
+    # FRS / migration
+    if ($F.Mode -eq 'FRS') { Add-F 'medium' '(domain)' 'SYSVOL is still replicated by FRS (deprecated; Server 2019+ DCs cannot be added)' "Migrate one step at a time, after hours, AD replication healthy: $(& $cmd '-Mode FrsMigrate')  (Prepared -> Redirected -> Eliminated)" }
+    elseif ($F.Mode -eq 'Migrating') { Add-F 'medium' '(domain)' "FRS -> DFSR migration is part-way ($($F.Global))" "Finish it: $(& $cmd '-Mode FrsMigrate')" }
+    if ($F.ReplFails -gt 0) { Add-F 'high' '(domain)' "AD replication has failures (repadmin /replsummary) - fix these before any SYSVOL work" 'repadmin /showrepl; a partner silent for weeks is usually a removed DC: Remove-StaleDomainController.ps1 (ToolKit)' }
+    foreach ($s in @($F.Stale)) { Add-F 'medium' '(domain)' "SYSVOL topology still lists '$($s.Name)', which is not a domain controller any more" "$(& $cmd "-Mode RemoveStaleMember -Member '$($s.Name)'")" }
+    foreach ($x in $ok) {
+        $nm = $x.Name; $sh = @($x.Shares | ForEach-Object { "$_".Split('=')[0] }); $svOk = $sh -contains 'SYSVOL'; $nlOk = $sh -contains 'NETLOGON'
+        $l = $x.Last; $t = { param($id) if ($l.Contains("$id")) { [datetime]$l["$id"] } else { [datetime]::MinValue } }
+        $pend2213 = (& $t 2213) -gt (& $t 2214) -and (& $t 2213) -gt [datetime]::MinValue
+        $stop4012 = (& $t 4012) -gt [datetime]::MinValue -and (& $t 4012) -gt (& $t 4602) -and (& $t 4012) -gt (& $t 4604)
+        $initNoEnd = (& $t 4614) -gt (& $t 4604) -and (& $t 4614) -gt [datetime]::MinValue
+        $x.Healthy = ($F.Mode -ne 'FRS') -and $svOk -and $nlOk -and ($x.RfState -eq 4) -and -not $pend2213 -and -not $stop4012 -and $gpoN -and @($x.Missing).Count -eq 0 -and $x.PolicyFiles -gt 0
+        if ($x.DupSerial.Count -or $x.DebugSerial) { Add-F 'high' $nm "Two volumes share a serial number ($(@($x.DupSerial) -join '; '))$(if ($x.DebugSerial) { ' - DFSR debug log: "Multiple volumes share the same volume serial"' }) - usually a backup VHDX of C: left mounted" 'Dismount the extra volume (Disk Management / Dismount-DiskImage), stop the backup job that mounts it (e.g. Windows Server Backup schedule), restart DFSR; then diagnose again.' }
+        if ($pend2213) { Add-F 'high' $nm "SYSVOL replication PAUSED after a dirty shutdown (event 2213 $(([datetime]$l['2213']).ToString('g')), no 2214 since)" "$(& $cmd "-Mode Resume -Target $nm")" }
+        if ($stop4012) { Add-F 'high' $nm "DFSR stopped replicating SYSVOL - offline longer than MaxOfflineTimeInDays ($($x.MaxOffline)) (event 4012 $(([datetime]$l['4012']).ToString('g')))" '(see the resync line below)' }
+        if ($initNoEnd -and -not $stop4012) { Add-F 'medium' $nm "Initial SYSVOL sync started (4614) but never finished (no 4604)" '(see the resync line below)' }
+        if ($F.Mode -ne 'FRS' -and $null -ne $x.RfState -and $x.RfState -ne 4) { Add-F $(if ($x.RfState -eq 5) { 'high' } else { 'medium' }) $nm "DFSR 'SYSVOL Share' state $($x.RfState) ($(switch ($x.RfState) { 0 { 'uninitialized' } 1 { 'initialized' } 2 { 'initial sync' } 3 { 'auto recovery' } 5 { 'in error' } default { '?' } }); 4 = normal)" '(see the resync line below)' }
+        if ($F.Mode -ne 'FRS' -and $x.Dfsr -ne 'Running') { Add-F 'high' $nm "DFSR service is $($x.Dfsr)" "Start-Service DFSR on $nm (set it to Automatic)" }
+        if ($x.Netlogon -ne 'Running') { Add-F 'high' $nm "Netlogon service is $($x.Netlogon)" "Start-Service Netlogon on $nm" }
+        if ($gpoN -and -not $emptyAll -and @($x.Missing).Count) { Add-F 'medium' $nm "$(@($x.Missing).Count) of $gpoN GPO folder(s) missing in this DC's SYSVOL" '(see the resync line below)' }
+        if ((-not $svOk -or -not $nlOk)) {
+            $what = "$(@($(if (-not $svOk) { 'SYSVOL' }), $(if (-not $nlOk) { 'NETLOGON' })) -join ' and ' -replace '^ and | and $', '') not shared (SysvolReady = $($x.SysvolReady))"
+            if ($x.RfState -eq 4 -and -not @($x.Missing).Count -and $x.PolicyFiles -gt 0 -and -not $pend2213 -and -not $stop4012) { Add-F 'high' $nm $what "SYSVOL itself is fine here: $(& $cmd "-Mode ResetSysvolReady -Target $nm")" }
+            else { Add-F 'high' $nm $what '(fix the replication problem on this DC first - see the lines for this DC)' }
+        }
+        foreach ($t1 in @($x.Dcdiag)) { Add-F 'info' $nm "dcdiag $t1 failed" 'DFSREvent fails on any DFSR error in the last 24 h - it clears a day after the fix.' }
+        if ($F.Mode -eq 'FRS') { $j = @($x.Events | Where-Object { $_.Id -in 13568, 13559 }); if ($j.Count) { Add-F 'high' $nm 'FRS journal wrap (13568) - FRS stopped replicating on this DC' 'Migrate to DFSR (FrsMigrate) after the others are healthy; or the D2 (BurFlags) non-authoritative restore for FRS.' } }
+    }
+    # resync recommendation per broken DC
+    $healthy = @($ok | Where-Object { $_.Healthy })
+    foreach ($x in $ok) {
+        if ($x.Healthy -or $emptyAll -or $F.Mode -eq 'FRS') { continue }
+        $broken = @($out | Where-Object { $_.DC -eq $x.Name -and $_.Fix -match 'resync line below' }).Count
+        if (-not $broken) { continue }
+        if ($healthy.Count) { Add-F 'high' $x.Name "Re-pull SYSVOL from a healthy DC ($(@($healthy | ForEach-Object { $_.Name }) -join ', ') $(if ($healthy.Count -gt 1) { 'are' } else { 'is' }) healthy)" "$(& $cmd "-Mode NonAuthSync -Target $($x.Name) -Source $($healthy[0].Name)")" }
+        else { Add-F 'high' $x.Name 'No healthy DC to copy SYSVOL from - needs an AUTHORITATIVE restore (manual, reviewed)' "Pick the DC with ALL GPO folders ($(@($ok | Sort-Object { @($_.Missing).Count }, { -$_.PolicyFiles } | Select-Object -First 1 | ForEach-Object { $_.Name }))); back up its SYSVOL; on its SYSVOL Subscription set msDFSR-Enabled=FALSE + msDFSR-Options=1, other DCs msDFSR-Enabled=FALSE; restart DFSR everywhere (4114); enable it (4602), then the others (4614 -> 4604). Ask before doing this." }
+    }
+    if (-not @($out | Where-Object { $_.Sev -in 'high', 'medium' }).Count) { Add-F 'ok' '(all DCs)' "SYSVOL and NETLOGON look healthy on every DC ($($F.Mode); $gpoN GPOs, all present)" '' }
+    , $out.ToArray()
+}
+
+function Show-Report($D, $F, $A) {
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("Sigma Data Systems - SYSVOL / NETLOGON report  ($Version, $(Get-Date -Format 'yyyy-MM-dd HH:mm'))")
+    $lines.Add("Prepared by Sigma Data Systems Inc.")
+    $lines.Add("Domain $DomDns - SYSVOL replication: $($F.Mode) ($($F.Global)) - $(@($F.Gpos).Count) GPOs in AD - PDC $Pdc")
+    $lines.Add('')
+    $lines.Add(('{0,-16} {1,-7} {2,-8} {3,-6} {4,-6} {5,-9} {6,-10} {7}' -f 'DC', 'SYSVOL', 'NETLOGON', 'Ready', 'State', 'GPO dirs', 'Files', 'Key events (last)'))
+    foreach ($x in $D) {
+        if (-not $x.Ok) { $lines.Add(('{0,-16} not reachable: {1}' -f $x.Name, $x.Err)); continue }
+        $sh = @($x.Shares | ForEach-Object { "$_".Split('=')[0] })
+        $ev = (@($x.Events | Sort-Object { [datetime]$_.Last } -Descending | Select-Object -First 5 | ForEach-Object { "$($_.Id)x$($_.N)" })) -join ' '
+        $lines.Add(('{0,-16} {1,-7} {2,-8} {3,-6} {4,-6} {5,-9} {6,-10} {7}' -f $x.Name, $(if ($sh -contains 'SYSVOL') { 'yes' } else { 'NO' }), $(if ($sh -contains 'NETLOGON') { 'yes' } else { 'NO' }), "$($x.SysvolReady)", "$($x.RfState)", "$(@($x.PolicyFolders).Count)/$(@($F.Gpos).Count)", "$($x.PolicyFiles)", $ev))
+    }
+    if (@($F.Members).Count) { $lines.Add(''); $lines.Add("SYSVOL topology members: $((@($F.Members | ForEach-Object { $_.Name })) -join ', ')") }
+    $lines.Add(''); $lines.Add('FINDINGS AND FIXES')
+    foreach ($a in $A) { $lines.Add(("[{0}] {1}: {2}" -f $a.Sev.ToUpper(), $a.DC, $a.Finding)); if ($a.Fix) { $lines.Add("        -> $($a.Fix)") } }
+    $lines | ForEach-Object { Write-Host $_ }
+    $lines | Set-Content -LiteralPath (Join-Path $OutDir 'report.txt') -Encoding UTF8
+    $A | Export-Csv -LiteralPath (Join-Path $OutDir 'findings.csv') -NoTypeInformation -Encoding UTF8
+}
+
+function Invoke-Diagnose {
+    Step 'Reading every DC'
+    $D = @(foreach ($dc in $DcNames) { Log "  $dc ..."; Get-DcData $dc })
+    Step 'Domain: dfsrmig, SYSVOL topology, GPOs, AD replication'
+    $F = Get-DomainFacts
+    $A = Get-Analysis $D $F
+    Write-Host ''; Show-Report $D $F $A
+    , @($D, $F, $A)
+}
+
+# ------------------------------------------------------------------ helpers for the fixes
+function Backup-Sysvol([string]$dc) {
+    $sb = { param($st) $src = $null; $sv = "$((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' -ErrorAction SilentlyContinue).SysVol)"
+        foreach ($c in @($(if ($sv) { Join-Path (Split-Path $sv -Parent) 'domain' }), "$env:SystemRoot\SYSVOL\domain", "$env:SystemRoot\SYSVOL_DFSR\domain")) { if ($c -and (Test-Path -LiteralPath $c)) { $src = $c; break } }
+        if (-not $src) { return "no SYSVOL domain folder found" }
+        $dst = "C:\temp\SYSVOL-backup-$st"; New-Item -ItemType Directory -Path $dst -Force | Out-Null
+        $null = robocopy $src $dst /E /COPYALL /XD DfsrPrivate /R:1 /W:1 /NP /LOG:"$dst.log"
+        $n = @(Get-ChildItem -LiteralPath $dst -Recurse -File -ErrorAction SilentlyContinue).Count; "$dst ($n files, from $src, log $dst.log)" }
+    $r = if ($dc -ieq $Me) { & $sb $Stamp } else { Invoke-Command -ComputerName $dc -ScriptBlock $sb -ArgumentList $Stamp }
+    Log "SYSVOL backup on $dc -> $r" 'Green'; $r
+}
+function Wait-DfsrEvent([string]$dc, [int[]]$ids, [datetime]$after, [int]$minutes) {
+    $until = (Get-Date).AddMinutes($minutes)
+    while ((Get-Date) -lt $until) {
+        $sb = { param($ids, $after) @(Get-WinEvent -FilterHashtable @{ LogName = 'DFS Replication'; Id = $ids; StartTime = $after } -ErrorAction SilentlyContinue | Select-Object Id, TimeCreated) }
+        $ev = if ($dc -ieq $Me) { & $sb $ids $after } else { Invoke-Command -ComputerName $dc -ScriptBlock $sb -ArgumentList $ids, $after }
+        if (@($ev).Count) { return @($ev) }
+        Start-Sleep -Seconds 20
+    }
+    @()
+}
+function Get-SubscriptionDN([string]$dc) {
+    $c = Get-ADComputer $dc; "CN=SYSVOL Subscription,CN=Domain System Volume,CN=DFSR-LocalSettings,$($c.DistinguishedName)"
+}
+function Invoke-OnDc([string]$dc, [scriptblock]$sb, $argList = @()) { if ($dc -ieq $Me) { & $sb @argList } else { Invoke-Command -ComputerName $dc -ScriptBlock $sb -ArgumentList $argList } }
+function Test-Shares([string]$dc) { $s = Invoke-OnDc $dc { @(Get-SmbShare -ErrorAction SilentlyContinue | Where-Object { $_.Name -in 'SYSVOL', 'NETLOGON' } | ForEach-Object { $_.Name }) }; Log "$dc shares now: $(if (@($s).Count) { @($s) -join ', ' } else { 'NONE' })" $(if (@($s).Count -eq 2) { 'Green' } else { 'Yellow' }); @($s).Count -eq 2 }
+function Get-TargetName { if (-not $Target) { Log "-Target <DC> is required for -Mode $Mode." 'Red'; exit 1 }; $t = @($DcNames | Where-Object { $_ -ieq $Target.Split('.')[0] }); if (-not $t.Count) { Log "$Target is not a domain controller of $DomDns ($($DcNames -join ', '))." 'Red'; exit 1 }; $t[0] }
+
+# ------------------------------------------------------------------ modes
+switch ($Mode) {
+    'Diagnose' { $null = Invoke-Diagnose; Log "Diagnose only - nothing changed. Report: $(Join-Path $OutDir 'report.txt')" 'Cyan' }
+
+    'ResetSysvolReady' {
+        $t = Get-TargetName; Step "Checking $t"
+        $x = Get-DcData $t; $F = Get-DomainFacts; $gpo = @($F.Gpos | ForEach-Object { $_.Id }); $miss = @($gpo | Where-Object { @($x.PolicyFolders) -notcontains $_ })
+        if (-not $x.Ok) { Log "Can't read $t ($($x.Err))." 'Red'; exit 1 }
+        if ($F.Mode -ne 'FRS' -and $x.RfState -ne 4) { Log "Refused: DFSR SYSVOL state on $t is $($x.RfState), not 4 (normal) - fix replication first (Diagnose)." 'Red'; exit 1 }
+        if ($miss.Count -or -not $x.PolicyFiles) { Log "Refused: $t's SYSVOL is missing $($miss.Count) GPO folder(s) / has $($x.PolicyFiles) files - sharing it would serve broken Group Policy. Resync it first." 'Red'; exit 1 }
+        Confirm-Yes "Set SysvolReady = 1 and restart Netlogon on $t (logons on that DC pause for a few seconds)."
+        Invoke-OnDc $t { Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' -Name SysvolReady -Value 1 -Type DWord; Restart-Service Netlogon -Force }
+        Start-Sleep -Seconds 10; if (Test-Shares $t) { Log "Done - SYSVOL and NETLOGON are shared on $t." 'Green' } else { Log 'Shares not back yet - check the Netlogon / DFSR event logs on the DC.' 'Yellow' }
+    }
+
+    'Resume' {
+        $t = Get-TargetName; Step "Checking $t for event 2213"
+        $x = Get-DcData $t; if (-not $x.Ok) { Log "Can't read $t ($($x.Err))." 'Red'; exit 1 }
+        $l = $x.Last; if (-not $l.Contains('2213')) { Log "No event 2213 on $t in the last $Days days - nothing to resume." 'Yellow'; exit 0 }
+        if ($l.Contains('2214') -and [datetime]$l['2214'] -gt [datetime]$l['2213']) { Log "Already resumed (2214 at $($l['2214']))." 'Green'; exit 0 }
+        $g = "$($x.Resume2213)"; if (-not $g) { Log "Could not read the volume GUID from the 2213 event - run the wmic command printed in that event on $t." 'Red'; exit 1 }
+        Confirm-Yes "Resume DFSR replication on $t for volume $g (event 2213 $($l['2213']))."
+        $at = Get-Date
+        Invoke-OnDc $t { param($g) $v = Get-CimInstance -Namespace root\microsoftdfs -ClassName DfsrVolumeConfig | Where-Object { "$($_.VolumeGuid)" -ieq $g } | Select-Object -First 1; if (-not $v) { throw "volume $g not found in DfsrVolumeConfig" }; Invoke-CimMethod -InputObject $v -MethodName ResumeReplication | Out-Null } @($g)
+        $ev = Wait-DfsrEvent $t @(2214) $at 5
+        if ($ev.Count) { Log "Resumed - event 2214 at $($ev[0].TimeCreated)." 'Green' } else { Log 'No 2214 yet - check the DFS Replication log on the DC.' 'Yellow' }
+        $null = Test-Shares $t
+    }
+
+    'NonAuthSync' {
+        $t = Get-TargetName
+        if ($DcNames.Count -lt 2) { Log 'Refused: this is the only DC - a non-authoritative sync needs a healthy partner. (Single DC: authoritative restore, manual.)' 'Red'; exit 1 }
+        Step 'Diagnosing all DCs first'
+        $r = Invoke-Diagnose; $D = $r[0]; $F = $r[1]
+        if ($F.Mode -ne 'DFSR') { Log "Refused: SYSVOL is replicated by $($F.Mode) - this fix is for DFSR (finish the FRS migration first)." 'Red'; exit 1 }
+        if ($F.ReplFails -gt 0) { Log 'Refused: AD replication has failures - fix those first (the SYSVOL subscription change has to reach the target).' 'Red'; exit 1 }
+        $healthy = @($D | Where-Object { $_.Ok -and $_.Healthy -and $_.Name -ine $t })
+        if ($Source) { $healthy = @($healthy | Where-Object { $_.Name -ieq $Source.Split('.')[0] }); if (-not $healthy.Count) { Log "Refused: $Source is not a healthy DC (SYSVOL shared, state 4, all GPO folders, no 2213 / 4012)." 'Red'; exit 1 } }
+        if (-not $healthy.Count) { Log 'Refused: no other DC has a complete, healthy SYSVOL to copy from. That needs an authoritative restore (manual) - see the report.' 'Red'; exit 1 }
+        $src = $healthy[0].Name; $sub = Get-SubscriptionDN $t
+        Confirm-Yes "Non-authoritative SYSVOL resync of $t from ${src}: back up $t's SYSVOL, disable its SYSVOL subscription, wait for 4114, enable it again and wait for the fresh copy (4614 -> 4604). SYSVOL / NETLOGON on $t go offline for a few minutes - do it outside logon hours."
+        Backup-Sysvol $t | Out-Null
+        Step "1/2 Disable SYSVOL on $t"
+        $at = Get-Date
+        Set-ADObject $sub -Server $src -Replace @{ 'msDFSR-Enabled' = $false }
+        $null = repadmin /syncall $src /AdeP 2>&1; Invoke-OnDc $t { $null = dfsrdiag pollad 2>&1 }
+        $ev = Wait-DfsrEvent $t @(4114) $at $WaitMinutes
+        if (-not $ev.Count) { Log "No event 4114 on $t within $WaitMinutes min. It is safe to re-enable now: Set-ADObject '$sub' -Replace @{'msDFSR-Enabled'=`$true}" 'Red'; exit 1 }
+        Log "4114 on $t at $($ev[0].TimeCreated) - SYSVOL disabled." 'Green'
+        Step "2/2 Enable SYSVOL on $t (pulls a fresh copy from $src)"
+        $at = Get-Date
+        Set-ADObject $sub -Server $src -Replace @{ 'msDFSR-Enabled' = $true }
+        $null = repadmin /syncall $src /AdeP 2>&1; Invoke-OnDc $t { $null = dfsrdiag pollad 2>&1 }
+        $ev = Wait-DfsrEvent $t @(4604) $at $WaitMinutes
+        if ($ev.Count) { Log "4604 on $t at $($ev[0].TimeCreated) - SYSVOL initialized from $src." 'Green' } else { $e2 = Wait-DfsrEvent $t @(4614) $at 1; Log "$(if ($e2.Count) { "4614 seen (initial sync waiting for $src) but " })no 4604 within $WaitMinutes min - check that $src replicates, then run Diagnose again." 'Yellow' }
+        $null = Test-Shares $t
+        Log 'dcdiag DFSREvent keeps failing for 24 h because of the old error events - run Diagnose again tomorrow.' 'Cyan'
+    }
+
+    'RemoveStaleMember' {
+        if (-not $Member) { Log '-Member <name> is required.' 'Red'; exit 1 }
+        if ($DcNames -icontains $Member.Split('.')[0]) { Log "Refused: $Member is still a domain controller. Demote / clean up its AD metadata first (Remove-StaleDomainController.ps1)." 'Red'; exit 1 }
+        $F = Get-DomainFacts
+        if ($F.Mode -eq 'FRS') { Log 'SYSVOL is on FRS - stale FRS members are removed with the DC metadata clean-up (Remove-StaleDomainController.ps1), not here.' 'Yellow'; exit 1 }
+        $m = @($F.Members | Where-Object { $_.Name -ieq $Member.Split('.')[0] })
+        if (-not $m.Count) { Log "No SYSVOL topology member named $Member (members: $((@($F.Members | ForEach-Object { $_.Name })) -join ', '))." 'Yellow'; exit 0 }
+        Confirm-Yes "Remove the SYSVOL topology member '$($m[0].Name)' ($($m[0].DN)) - after a SYSVOL backup on $Me."
+        Backup-Sysvol $Me | Out-Null
+        $o = Get-ADObject $m[0].DN -Properties ProtectedFromAccidentalDeletion; if ($o.ProtectedFromAccidentalDeletion) { Set-ADObject $m[0].DN -ProtectedFromAccidentalDeletion $false }
+        Remove-ADObject $m[0].DN -Recursive -Confirm:$false
+        Log "Removed $($m[0].Name) from the SYSVOL topology." 'Green'
+        $null = repadmin /syncall $Pdc /AdeP 2>&1
+        Log 'If DFSR on a remaining DC was stuck waiting for that partner (4012), run Diagnose - it shows the next step.' 'Cyan'
+    }
+
+    'FrsMigrate' {
+        $F = Get-DomainFacts
+        $cur = 0; $g = (dfsrmig /getglobalstate 2>&1 | Out-String)
+        if ($g -match "'Eliminated'") { Log 'SYSVOL already uses DFSR (Eliminated) - nothing to migrate.' 'Green'; exit 0 }
+        if ($g -match "'Redirected'") { $cur = 2 } elseif ($g -match "'Prepared'") { $cur = 1 }
+        $next = if ($State) { $State } else { $cur + 1 }
+        if ($next -le $cur) { Log "Global state is already $cur." 'Yellow'; exit 0 }
+        if ($next -gt $cur + 1) { Log "Refused: one step at a time (current $cur, asked $next). Run it again after each step." 'Red'; exit 1 }
+        Step 'Checks before the step'
+        if ($F.ReplFails -gt 0) { Log 'Refused: AD replication has failures - every DC must replicate before migrating SYSVOL.' 'Red'; exit 1 }
+        $D = @(foreach ($dc in $DcNames) { Get-DcData $dc }); $bad = @($D | Where-Object { -not $_.Ok }); if ($bad.Count) { Log "Refused: can't reach $(@($bad | ForEach-Object { $_.Name }) -join ', ') - every DC has to take part." 'Red'; exit 1 }
+        $nodfsr = @($D | Where-Object { $_.Dfsr -ne 'Running' }); if ($nodfsr.Count) { Log "Refused: DFSR not running on $(@($nodfsr | ForEach-Object { $_.Name }) -join ', ') (Set-Service DFSR -StartupType Automatic; Start-Service DFSR)." 'Red'; exit 1 }
+        $wrap = @($D | Where-Object { @($_.Events | Where-Object { $_.Id -in 13568, 13559 }).Count }); if ($wrap.Count) { Log "Warning: FRS journal wrap on $(@($wrap | ForEach-Object { $_.Name }) -join ', ') - its FRS copy may be stale; Prepared copies from the local FRS SYSVOL." 'Yellow' }
+        $name = @{ 1 = 'Prepared (DFSR builds a copy in SYSVOL_DFSR; FRS still serves SYSVOL)'; 2 = 'Redirected (SYSVOL share moves to the DFSR copy)'; 3 = 'Eliminated (FRS removed - CANNOT be undone)' }[$next]
+        Backup-Sysvol $Pdc | Out-Null
+        Confirm-Yes "dfsrmig /setglobalstate $next - $name. Run during quiet hours."
+        if ($next -eq 3 -and -not $Force) { if ((Read-Host 'Eliminated cannot be rolled back. Type ELIMINATE') -cne 'ELIMINATE') { Log 'Cancelled.' 'Yellow'; exit 1 } }
+        $null = dfsrmig /setglobalstate $next 2>&1
+        Log "Global state set to $next - waiting for every DC (up to $WaitMinutes min)" 'Cyan'
+        $until = (Get-Date).AddMinutes($WaitMinutes); $done = $false
+        while ((Get-Date) -lt $until) {
+            $null = repadmin /syncall $Pdc /AdeP 2>&1; foreach ($dc in $DcNames) { try { Invoke-OnDc $dc { $null = dfsrdiag pollad 2>&1 } } catch { } }
+            $ms = (dfsrmig /getmigrationstate 2>&1 | Out-String); if ($ms -match 'All domain controllers have migrated successfully') { $done = $true; break }
+            Start-Sleep -Seconds 30
+        }
+        if ($done) { Log "Every DC reached state $next." 'Green'; if ($next -lt 3) { Log "Check SYSVOL / NETLOGON (Diagnose), then run the next step: -Mode FrsMigrate" 'Cyan' } else { Log 'FRS is gone - SYSVOL is replicated by DFSR. Run Diagnose.' 'Green' } }
+        else { Log "Not all DCs report state $next yet:`n$((dfsrmig /getmigrationstate 2>&1 | Out-String).Trim())`nWait and check again with: dfsrmig /getmigrationstate" 'Yellow' }
+    }
+}
+Log "Files: $OutDir" 'Cyan'
+'@
+
 # ======================= Remove-StaleDomainController.ps1 =======================
 $Script:Payloads['Remove-StaleDomainController'] = @'
 <#
@@ -28584,8 +28995,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAzzkX40RV+rn1+
-# 6k9wFTTKyVLLskNfxJxTWmJC/J/T4qCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDiqZBaRQqq/smS
+# JvtSh/KGPxQxP6egM1Kksh8p0ADQJaCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -28722,33 +29133,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCCrWSxFpjhyQL6T2Wvy7vTh4es6aIo+xURyRzGBx+2JvzANBgkqhkiG9w0BAQEF
-# AASCAgAIQeDzMurQCmVDXIkKAckFN4Nah0DoC23vI60cfH6Mv3ZafyYKafloKAzD
-# iHiZ67I/3nadVy+jS88KSMUYKbEeauI5MLKSkAMEaG9B8SQB9sPM/cnRh41CwNKS
-# Stgk7UF2a/6r73NNSFSmBeqnOAOMZPGKWiQfHoDxeSLlycXhA7+jZQraafDR8Abo
-# Ky+ZaLp4G78Vk25REmGPInpKg3u6hmW+avI2qK+45sKjaFLUqa2leuG87VLY9PVe
-# kP8vKu8WOzLT00GkEy2R6d7+KCCAdMM4C2OXNwcZ7OBmyezFHXGFZmGGyStxRvXl
-# lFmZbGSClb+FYe1Q1unFuUWNEGJhulkuxkdbWcAdij/C3iZudJwKsmdfZqsYVZYI
-# 4pxh0b0bfjsMMHPt856/h7k4o+um0whjYkm0+bamLbmLgvkK+brkN8lu5sA7DGHn
-# jtwqEPIqGDEdzRVjTVQa5BBgLG9hzuVqq2GbL70zUxqYFHZxZ0d5pFgHTcdABBQt
-# xixvBPsMYwFE/FkRNLF84gJd3Pb7HPXTIiFqNSNOk2BinbH1NaZqDBRmVWayorYG
-# 5PDwvqwXMMMcgpWzyVO96cCFJLCn7Y1XBM1Tw+oK0aVyDxzgp/lj7yiSwEnObQGY
-# pKSJYm9+oy+rnzNOe6ab2L3clvbpU4eCA//U5tOy4QQ4UBHxcKGCAyYwggMiBgkq
+# BCCblixgxz5W+Y0mYJjw0OoMwyCYSlCN/NUPn1DYinYQtDANBgkqhkiG9w0BAQEF
+# AASCAgCDGVFtpW5NPIrdKP4Q/wxPjMp8/fBbjBym/WEmvw8X29UTEc8FiN8/dslM
+# TzalB/SqW6QqEd/nL+AxEjD7v9TR7uS7cjDmn0dSaKJ3ZbL8VvaTFcnRdZDZ4zes
+# u0fZOYLucAQXL5g9dCqsqM2F3FH3lRLUgPzufx754uzEVt5i/kQPFoDmKtlSLthd
+# 61dkGxRaLgAlrBgQSedUKbK8f89PHmZM5pl54ZiqYqnugFoDnBdIsibgbgrMawvl
+# 6xYEZEDU0NAWWoII448c1T5itJ0FvXqVLN+10WgrqK/Rhvy5iDv8wYmcxy47vYbi
+# J5d8/Abkyq2rKqtqPOTOrelN9dWac0uSruzMuz3KyaWspd5pwAfz2ToivyhtvLDf
+# FUGmOzAEKESAJAbhTbfMe6k8U5mgrFBKMS+nFhw5srDJqh1xedHGW9Dz6to9jwlr
+# 9dgSmk5KyL1n/AuVoFZYUgR+Gg27GtK5a+J5phlGmCIqhBrz8E3A4SLd8583IHHc
+# n9ldjhJXmRwBZnpqR0JHCo8Vy67xrXPaE4RHkJtssAhYzlyaNSHHVlTliSfCJuS5
+# wV6AjoAppdGQ0q5RI9BbYIclSy1VlMR+vWYqI7R6Rrsn4GXY+D2iCmT/sJ4p24pm
+# QSEGVBb+NLcdjzzQTWmTdGiCqjIhg5mGwnfR/wlA0z7O+CU/FaGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMjEyMTMyMTJaMC8GCSqGSIb3DQEJBDEiBCDg6BQ8
-# CB4J7F2lKeSvcOmlrtSpg123ToyKqHYCABRK7DANBgkqhkiG9w0BAQEFAASCAgAu
-# 9F1Y2NgM21L49j9Q+8IJuLkorQ0+gK/xnF0f/SOxa3OCspAMn3w2aQOEroPY7HYo
-# q0MZ/gpB0og1T8BuHBQaUIOhWy1fVM3IbIG6CeUX1i677B8B11VDru5+68Uocz0k
-# lUBduMyyoIl43/AvqU2kq47/OonUajXSZAZVpFFLI3EFlQQl1Y6cry0+TAMX8Doa
-# vgG1WsHcd5X0XF3+S2hx0nCGHW8+ZxqDHVIVuxtuvmARilEqZ4Yr2xpRqZE72atW
-# Plj4MZch1XPYr8sylizBPX8fAGRLtngjkUv/7R3HnPEZf+LgwHiZjZqRlkcbu9q8
-# VdfO581Dm756miu8oPa92yJp6pVTlcpkKZuR8sFO4vXo9p8jex/nC1mqTR3JkhbL
-# uW11Erxi2VcCU4tyETHGRv6MDX6TM3X1uBZjPWcKYwLpvCNBShTP+ECuvbcmXGdD
-# Rdglge4e7hwGQVrTsTSfwKu87Ir7ujJqP9miZMC8qRA4dFYpyUigmFXGJWqOqQOe
-# DqoO7Ku99HSZ2gmamgDLZgBBIEbhtMrmOOULa1SXJkK/9XLAcb2LSA+eXi2ZIV5i
-# Qwqm1xycvdXmMdTnebZRyS7x2HYsagUVXDnlVe0FQV+d5NgZdQ8K4katbaze6nWD
-# I3Rofmdj3c4jz/sK41J5c4RiVPen/CPhx1Cmt67MdA==
+# CSqGSIb3DQEJBTEPFw0yNjEyMjEyMjAyMDlaMC8GCSqGSIb3DQEJBDEiBCBjoRKl
+# QmksBVzzZJOSi9zJEgaFhWdEivGk26eVYMC39DANBgkqhkiG9w0BAQEFAASCAgCY
+# dTbRuoUQkdttNzVxzyoPZr//sIXttKKb9DXcm3L13NxiUgrrxzA9XQwbXR8UM2iD
+# VUc1AJcYqG/PDLzXqkR50H8QAw0ick1JgxCcgcYO8RvIw1YsuAE+ePXzU/qVmPgl
+# go1rYU/uFfLnZGwZvZWShkHH9/IBKvjLVOGo79w3QRHwONhdQEgDSwwVwhxB6bvk
+# 8Dhqy+RLRPip1iCMrwIYo4rlqx6reWPNqSO4R/N45VGl5WXzxTXkV2vr15q4/Ru8
+# IaVWf8qWtL8+uKyr+N3G1HQocH7mSe8P2YYgz+tw2xRpQ87U35n5zO2+HfopEABU
+# 1risjpswjw2m+xqSTihhhEUDyQsavxcqtJiYUTQhtQZ0Tv6598dubIwFbpHemQm7
+# FyNzyMoGrZ5LJndTG1Y8ddZUCONFRqh9IpEN0zPxHc+/HAURpXqScjfD8jthwmAa
+# PCkwee4Denn+n+4+fbo0CF4KE6P0kcrlKT5sEP/42XdPR1FP4bFZGtoV6hWtlFOT
+# ja8rj/Q+YAzwDHgQ+IfDbnNoS3x0nOx1J1iNZUeZCE0RQQO/hs2Y6GbrSYziHb8o
+# 66whdyCp/px8WHOEXoI6xFtLBWbcKiTtnAJN/lDX8tSBHHWr5flaDI9OzEfWcOuf
+# TzzFfeUr7j7luoGBEgxGEAcxVJFDtTlYmoLt8pqVjw==
 # SIG # End signature block
