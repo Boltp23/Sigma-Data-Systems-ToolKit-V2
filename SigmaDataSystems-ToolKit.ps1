@@ -3588,6 +3588,15 @@ function Invoke-M365TopDomains {
     Write-Host '  Use the inbound list to pre-whitelist top partners before switching mail filtering (e.g. Barracuda) on.' -ForegroundColor DarkGray
 }
 
+function Invoke-M365CompromiseCheck {
+    Write-Title 'M365 IR: mailbox compromise check (read-only) - sign-ins, inbox rules, forwarding, MFA changes, apps, sent mail, audit log'
+    Write-Host '  Sign in twice with codes at microsoft.com/devicelogin (Microsoft Graph, then Exchange Online) as the client tenant Global Administrator.' -ForegroundColor DarkGray
+    $u = Read-Default 'User to check (e-mail / UPN)' ''
+    if (-not $u) { return }
+    $d = Read-Int 'How many days back (1-30)' 14
+    Invoke-Tool 'Invoke-SDSIM365CompromiseCheck' ([ordered]@{ User = $u; Days = $d; DeviceCode = $true; OutRoot = (Get-OutDir 'M365Compromise') }) | Out-Null
+}
+
 function Invoke-M365TenantHardening {
     Write-Title 'M365: tenant hardening audit (legacy auth, forwarding, audit log, Defender policies, alerts, admins)'
     $p = [ordered]@{ OutputPath = (Get-OutDir 'M365') }
@@ -4425,6 +4434,7 @@ $Script:Menu = @(
     @{               Text = 'M365: failed sign-in ALERT check - user + IP -> error codes -> verdict (Augmentt)'; Action = { Invoke-M365SignInCheck } }
     @{               Text = 'M365 IR: Microsoft-Extractor-Suite (Invictus IR) - evidence triage, user or tenant';  Action = { Invoke-M365ExtractorSuite } }
     @{               Text = 'M365 IR: Hawk - compromised user / tenant investigation';                         Action = { Invoke-M365Hawk } }
+    @{               Text = 'M365 IR: Sigma mailbox compromise check - one user -> verdict + findings (read-only)'; Action = { Invoke-M365CompromiseCheck } }
     @{               Text = 'M365 audit: CISA ScubaGear - SCuBA secure-baseline assessment (HTML)';             Action = { Invoke-M365ScubaGear } }
     @{               Text = 'M365 audit: Maester - automated Entra / Exchange / CISA security tests (HTML)';    Action = { Invoke-M365Maester } }
     @{               Text = 'M365: domain impersonation / spoofing - headers, SPF/DMARC, look-alike domains, Direct Send'; Action = { Invoke-ImpersonationCheck } }
@@ -18999,6 +19009,350 @@ switch ($Action) {
 exit $exit
 '@
 
+# ======================= Invoke-SDSIM365CompromiseCheck.ps1 =======================
+$Script:Payloads['Invoke-SDSIM365CompromiseCheck'] = @'
+<#
+.SYNOPSIS
+    Sigma Data Systems - Microsoft 365 mailbox compromise check for ONE user (read-only).
+
+.DESCRIPTION
+    Prepared by Sigma Data Systems Inc.
+
+    Investigates whether a Microsoft 365 account / mailbox looks compromised, for tenants Sigma manages WITHOUT GDAP:
+    sign in to the client's tenant with a Global Administrator (or Security Reader + Exchange View-Only) account when asked.
+    READ-ONLY: nothing is changed in the tenant. Nothing about the client is stored in the script.
+
+    What it looks at (last -Days days, default 14):
+      Sign-ins        Entra sign-in log (needs Entra ID P1) - countries, IPs, apps, failures, legacy protocols;
+                      without P1 the unified audit log's UserLoggedIn records (IPs only)
+      Inbox rules     forwarding / redirect, delete, move to RSS / Archive / Conversation History, mark as read,
+                      finance / security keywords, odd names - the usual attacker rules (hidden rules included)
+      Forwarding      mailbox forwarding (ForwardingSmtpAddress / ForwardingAddress)
+      Permissions     Full Access and Send As granted to others
+      MFA / account   security info registered or changed, password resets, consent to apps (Entra audit log)
+      App consents    apps the user granted mail / file access to
+      Sent mail       message trace: messages per day, external recipients, top subjects (spam / phishing blast)
+      Audit log       mailbox and admin operations of the user: new / changed inbox rules, forwarding, permission
+                      changes, file downloads, mail sent, from which IPs
+      Risk            Entra ID Protection risky-user state (needs Entra ID P2; skipped otherwise)
+    Gives a verdict - LIKELY COMPROMISED / SUSPICIOUS / NO SIGNS FOUND - with the findings behind it.
+
+    Output: C:\temp\M365Compromise\<date-time>\ (generic name, no client names): findings.csv, signins.csv, log.txt;
+    -JsonOut writes the whole result as JSON (Sigma NOC).
+
+.PARAMETER User           The user to check (UPN / e-mail address).
+.PARAMETER Days           How far back to look (1-30, default 14; message trace goes back at most 10 days).
+.PARAMETER DeviceCode     Sign in with codes at https://microsoft.com/devicelogin (the Sigma NOC uses this).
+.PARAMETER OutRoot        Output folder root (default C:\temp\M365Compromise). With -JsonOut the files go straight into OutRoot.
+.PARAMETER JsonOut        Write the result as JSON here (Sigma NOC).
+
+.EXAMPLE
+    .\Invoke-SDSIM365CompromiseCheck.ps1 -User jdoe@contoso.com
+.EXAMPLE
+    .\Invoke-SDSIM365CompromiseCheck.ps1 -User jdoe@contoso.com -Days 30
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$User,
+    [ValidateRange(1, 30)][int]$Days = 14,
+    [switch]$DeviceCode,
+    [string]$OutRoot = 'C:\temp\M365Compromise',
+    [string]$JsonOut = ''
+)
+$ErrorActionPreference = 'Stop'
+$Version = '2026.12.21.1'
+$User = $User.Trim().ToLower()
+$OutDir = if ($JsonOut) { $OutRoot } else { Join-Path $OutRoot (Get-Date -Format 'yyyyMMdd-HHmmss') }
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+$LogFile = Join-Path $OutDir 'log.txt'
+function Log([string]$m, [string]$c = 'Gray') { $l = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; Write-Host $l -ForegroundColor $c; Add-Content -LiteralPath $LogFile -Value $l }
+$Find = New-Object System.Collections.Generic.List[object]; $Errs = New-Object System.Collections.Generic.List[string]
+function Finding([string]$sev, [string]$area, [string]$title, [string]$detail = '') { $Find.Add([pscustomobject]@{ Sev = $sev; Area = $area; Title = $title; Detail = $detail }); Log "[$($sev.ToUpper())] $area - $title $(if ($detail) { "($detail)" })" $(if ($sev -eq 'high') { 'Red' } elseif ($sev -eq 'medium') { 'Yellow' } else { 'Gray' }) }
+function Fail([string]$what) { $Errs.Add("$what"); Log "Could not read: $what" 'Yellow' }
+function Fail-Out([string]$msg) { Log $msg 'Red'; if ($JsonOut) { [ordered]@{ V = 1; Error = $msg } | ConvertTo-Json | Set-Content -LiteralPath $JsonOut -Encoding UTF8 }; exit 2 }
+$since = (Get-Date).ToUniversalTime().AddDays(-$Days); $sinceIso = $since.ToString('yyyy-MM-ddTHH:mm:ssZ')
+Log "Invoke-SDSIM365CompromiseCheck $Version - user $User - last $Days days - READ-ONLY" 'Cyan'
+
+# ------------------------------------------------------------------ modules + sign-in (same as Set-SDSIM365Baseline.ps1)
+$isAdmin = $false; try { $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { }
+foreach ($m in @('ExchangeOnlineManagement')) {   # Graph is called over REST (the Microsoft.Graph module's DLLs clash with Exchange Online's in Windows PowerShell 5.1)
+    if (-not (Get-Module -ListAvailable -Name $m)) {
+        $scope = if ($isAdmin) { 'AllUsers' } else { 'CurrentUser' }   # AllUsers = Program Files\WindowsPowerShell\Modules, always on the module path (also for SYSTEM / the NOC)
+        Log "Installing module $m ($scope) - one time, takes a minute" 'Yellow'
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 } catch { }
+        try {
+            if (-not (Get-PackageProvider -ListAvailable -Name NuGet -ErrorAction SilentlyContinue | Where-Object { $_.Version -ge [version]'2.8.5.201' })) { Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Scope $scope -Force | Out-Null }
+            Install-Module -Name $m -Scope $scope -Repository PSGallery -Force -AllowClobber -ErrorAction Stop
+        } catch { Log "Installing $m failed: $($_.Exception.Message)" 'Red' }
+    }
+    $loaded = $false
+    try { Import-Module $m -ErrorAction Stop; $loaded = $true } catch {
+        $roots = @("$env:ProgramFiles\WindowsPowerShell\Modules", (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WindowsPowerShell\Modules'), "$env:WINDIR\System32\config\systemprofile\Documents\WindowsPowerShell\Modules")
+        $psd = @(foreach ($r in $roots) { if ($r -and (Test-Path -LiteralPath (Join-Path $r $m))) { Get-ChildItem -LiteralPath (Join-Path $r $m) -Recurse -Filter "$m.psd1" -ErrorAction SilentlyContinue } }) | Sort-Object { try { [version]$_.Directory.Name } catch { [version]'0.0' } } -Descending | Select-Object -First 1
+        if ($psd) { try { Import-Module $psd.FullName -ErrorAction Stop; $loaded = $true } catch { } }
+    }
+    if (-not $loaded) {
+        $msg = "The PowerShell module $m is not installed and could not be installed automatically. On this computer, in PowerShell as Administrator, run: Install-Module $m -Scope AllUsers -Force"
+        Log $msg 'Red'
+        if ($JsonOut) { [ordered]@{ V = 1; Error = $msg } | ConvertTo-Json | Set-Content -LiteralPath $JsonOut -Encoding UTF8 }
+        exit 2
+    }
+}
+function Get-SDSIDeviceToken([string]$Tenant, [string]$ClientId, [string]$Scope, [string]$What) {
+    # OAuth device-code sign-in: prints "To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ..."
+    $base = "https://login.microsoftonline.com/$Tenant/oauth2/v2.0"; $ct = 'application/x-www-form-urlencoded'
+    $dc = Invoke-RestMethod -Method Post -Uri "$base/devicecode" -Body @{ client_id = $ClientId; scope = "$Scope offline_access" } -ContentType $ct
+    Write-Host $dc.message
+    $until = (Get-Date).AddSeconds([int]$dc.expires_in); $wait = [Math]::Max(3, [int]$dc.interval); $tok = $null
+    while (-not $tok -and (Get-Date) -lt $until) {
+        Start-Sleep -Seconds $wait
+        try { $tok = Invoke-RestMethod -Method Post -Uri "$base/token" -Body @{ grant_type = 'urn:ietf:params:oauth:grant-type:device_code'; client_id = $ClientId; device_code = $dc.device_code } -ContentType $ct }
+        catch { $e = "$($_.ErrorDetails.Message)"; if ($e -match 'authorization_pending') { continue }; if ($e -match 'slow_down') { $wait += 5; continue }
+            $m = $e; try { $m = ($e | ConvertFrom-Json).error_description } catch { }; throw "$What sign-in failed: $m" }
+    }
+    if (-not $tok) { throw "$What sign-in timed out (no sign-in with the code)." }
+    $tok
+}
+function Invoke-MgGraphRequest([string]$Method = 'GET', [string]$Uri, $Body = $null, [string]$ContentType = 'application/json') {   # Graph over REST with the device-code token
+    $u = if ($Uri -match '^https://') { $Uri } else { "https://graph.microsoft.com/$Uri" }
+    $h = @{ Authorization = "Bearer $script:GraphToken" }
+    for ($try = 1; ; $try++) {   # Graph throttles (429) and has short outages (503 / 504): wait (Retry-After, else 5 / 10 / 20 / 40 s) and try again, up to 6 times
+        try {
+            if ($null -ne $Body -and "$Body") { return Invoke-RestMethod -Method $Method -Uri $u -Headers $h -Body ([Text.Encoding]::UTF8.GetBytes("$Body")) -ContentType "$ContentType; charset=utf-8" }
+            else { return Invoke-RestMethod -Method $Method -Uri $u -Headers $h }
+        } catch {
+            $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+            if ($code -in 429, 503, 504 -and $try -lt 6) {
+                $wait = [Math]::Min(60, 5 * [Math]::Pow(2, $try - 1)); try { $ra = "$($_.Exception.Response.Headers['Retry-After'])"; if (-not $ra) { $ra = "$(@($_.Exception.Response.Headers.GetValues('Retry-After'))[0])" }; if ($ra -match '^\d+$') { $wait = [Math]::Min(120, [int]$ra + 1) } } catch { }
+                Write-Host "Graph is busy (HTTP $code) on $Uri - waiting $wait s, try $($try + 1) of 6"; Start-Sleep -Seconds $wait; continue
+            }
+            $m = "$($_.ErrorDetails.Message)"; try { $m = ($m | ConvertFrom-Json).error.message } catch { }; if (-not $m) { $m = $_.Exception.Message }; throw "Graph $Method $Uri : $m"
+        }
+    }
+}
+function Disconnect-MgGraph { $script:GraphToken = '' }
+
+# read-only Graph permissions (Microsoft Graph Command Line Tools app; the first time per tenant Microsoft asks a Global Admin to consent)
+$scopes = @('AuditLog.Read.All', 'Directory.Read.All', 'UserAuthenticationMethod.Read.All', 'IdentityRiskyUser.Read.All', 'Organization.Read.All', 'User.Read')
+$script:GraphToken = ''
+function Get-GraphAll([string]$uri, [int]$max = 1000) {   # follows @odata.nextLink
+    $out = New-Object System.Collections.Generic.List[object]; $u = $uri
+    while ($u -and $out.Count -lt $max) { $r = Invoke-MgGraphRequest GET $u; foreach ($x in @($r.value)) { if ($x) { $out.Add($x) } }; $u = "$($r.'@odata.nextLink')" }
+    , $out.ToArray()
+}
+Write-Host 'SDSI-STEP: 1 of 2 - Microsoft Graph'
+Log 'Sign in to Microsoft Graph with the client tenant Global Administrator (read-only permissions).' 'Yellow'
+try { $t = Get-SDSIDeviceToken 'organizations' '14d82eec-204b-4c2f-b7e8-296a70dab67e' (($scopes | ForEach-Object { "https://graph.microsoft.com/$_" }) -join ' ') 'Microsoft Graph'; $script:GraphToken = $t.access_token } catch { Fail-Out "$($_.Exception.Message)" }
+$org = (Invoke-MgGraphRequest GET 'v1.0/organization').value | Select-Object -First 1; $tenantName = "$($org.displayName)"; $tenantId = "$($org.id)"; $me = "$((Invoke-MgGraphRequest GET 'v1.0/me?$select=userPrincipalName').userPrincipalName)"
+$initialDomain = "$(@($org.verifiedDomains | Where-Object { $_.isInitial }) | Select-Object -First 1 -ExpandProperty name)"
+$ourDomains = @($org.verifiedDomains | ForEach-Object { "$($_.name)".ToLower() })
+Log "Graph: tenant $tenantName ($initialDomain) - signed in as $me" 'Cyan'
+Write-Host 'SDSI-STEP: 2 of 2 - Exchange Online'
+Log "Now sign in to Exchange Online for $tenantName (second code)" 'Yellow'
+$exo = $false
+try {
+    if ($PSVersionTable.PSVersion.Major -ge 7 -and -not $DeviceCode) { Connect-ExchangeOnline -ShowBanner:$false }
+    else { $et = Get-SDSIDeviceToken $tenantId 'fb78d390-0c51-40cd-8e17-fdbfab77341b' 'https://outlook.office365.com/.default' 'Exchange Online'; Connect-ExchangeOnline -AccessToken $et.access_token -Organization $initialDomain -ShowBanner:$false }
+    $exo = $true
+} catch { Fail "Exchange Online sign-in: $($_.Exception.Message)" }
+Write-Host 'SDSI-STEP: signed in - reading settings'
+function Test-External([string]$addr) { $a = "$addr".ToLower() -replace '^smtp:', ''; if ($a -notmatch '@') { return $false }; $d = $a.Split('@')[-1]; -not ($ourDomains -contains $d) }
+
+# ------------------------------------------------------------------ the user
+$u = $null
+try { $u = Invoke-MgGraphRequest GET ("v1.0/users/" + [uri]::EscapeDataString($User) + '?$select=id,displayName,userPrincipalName,mail,accountEnabled,createdDateTime,lastPasswordChangeDateTime,userType,proxyAddresses') }
+catch { Fail-Out "User $User not found in $tenantName ($($_.Exception.Message))" }
+$uid = "$($u.id)"
+$UserInfo = [ordered]@{ Upn = "$($u.userPrincipalName)"; Name = "$($u.displayName)"; Enabled = [bool]$u.accountEnabled; Created = "$($u.createdDateTime)"; PwdChanged = "$($u.lastPasswordChangeDateTime)"; LastSignIn = ''; Type = "$($u.userType)" }
+try { $si0 = Invoke-MgGraphRequest GET ("v1.0/users/$uid" + '?$select=signInActivity'); $UserInfo.LastSignIn = "$($si0.signInActivity.lastSignInDateTime)" } catch { }
+if (-not $u.accountEnabled) { Finding 'info' 'Account' 'Sign-in is blocked (account disabled)' }
+try { if ($u.lastPasswordChangeDateTime -and ([datetime]$u.lastPasswordChangeDateTime).ToUniversalTime() -gt $since) { Finding 'info' 'Account' "Password changed $(([datetime]$u.lastPasswordChangeDateTime).ToLocalTime().ToString('g'))" } } catch { }
+
+# ------------------------------------------------------------------ sign-ins (Entra P1) - else from the audit log below
+$SignIns = @(); $SignInSrc = ''
+try {
+    $f = [uri]::EscapeDataString("userId eq '$uid' and createdDateTime ge $sinceIso")
+    $raw = Get-GraphAll ("v1.0/auditLogs/signIns?`$filter=$f&`$top=500") 2000
+    $SignInSrc = 'entra'
+    $SignIns = @(foreach ($s in $raw) { [pscustomobject]@{ T = "$($s.createdDateTime)"; Ip = "$($s.ipAddress)"; Country = "$($s.location.countryOrRegion)"; City = "$($s.location.city)"; State = "$($s.location.state)"
+        App = "$($s.appDisplayName)"; Client = "$($s.clientAppUsed)"; Ok = ([int]$s.status.errorCode -eq 0); Err = "$($s.status.failureReason)"; Risk = "$($s.riskLevelDuringSignIn)"; Os = "$($s.deviceDetail.operatingSystem)"; Browser = "$($s.deviceDetail.browser)"; Ca = "$($s.conditionalAccessStatus)" } })
+    Log "Sign-ins: $($SignIns.Count) in the Entra sign-in log" 'Cyan'
+} catch {
+    if ("$($_.Exception.Message)" -match 'premium|P1|license|Forbidden|Authorization_RequestDenied|RequestFromNonPremiumTenant') { Log 'Entra sign-in log not available (needs Entra ID P1) - using the unified audit log for sign-ins' 'Yellow'; $SignInSrc = 'audit' }
+    else { Fail "sign-in log: $($_.Exception.Message)"; $SignInSrc = 'audit' }
+}
+if ($SignInSrc -eq 'entra' -and $SignIns.Count) {
+    $ok = @($SignIns | Where-Object Ok); $bad = @($SignIns | Where-Object { -not $_.Ok })
+    $cty = @($ok | Where-Object { $_.Country } | Group-Object Country | Sort-Object Count -Descending)
+    $home1 = if ($cty.Count) { $cty[0].Name } else { '' }
+    foreach ($c in $cty) { if ($c.Name -ne $home1 -or ($home1 -and $home1 -ne 'US' -and $cty.Count -eq 1)) {
+        $ips = (@($c.Group | Select-Object -ExpandProperty Ip -Unique | Select-Object -First 4) -join ', ')
+        Finding 'high' 'Sign-ins' "Successful sign-in from $($c.Name) ($($c.Count)x)" "$ips; first $(([datetime](@($c.Group | Sort-Object T)[0].T)).ToLocalTime().ToString('g'))" } }
+    $legacy = @($ok | Where-Object { $_.Client -match 'IMAP|POP|SMTP|Exchange ActiveSync|Other clients|Authenticated SMTP|MAPI Over HTTP|Exchange Web Services' -and $_.Client -notmatch 'Mobile Apps and Desktop|Browser' })
+    if ($legacy.Count) { Finding 'medium' 'Sign-ins' "$($legacy.Count) successful sign-in(s) with a legacy / mail protocol" ((@($legacy | Group-Object Client | ForEach-Object { "$($_.Name) $($_.Count)x" })) -join ', ') }
+    $risky = @($SignIns | Where-Object { $_.Risk -in 'medium', 'high' })
+    if ($risky.Count) { Finding 'high' 'Sign-ins' "$($risky.Count) sign-in(s) Microsoft rated medium / high risk" "" }
+    if ($bad.Count -ge 20) { Finding 'medium' 'Sign-ins' "$($bad.Count) failed sign-ins (password spraying / guessing?)" ((@($bad | Group-Object Err | Sort-Object Count -Descending | Select-Object -First 3 | ForEach-Object { "$($_.Name) $($_.Count)x" })) -join '; ') }
+    elseif ($bad.Count) { Finding 'info' 'Sign-ins' "$($bad.Count) failed sign-in(s)" "" }
+    $mfaFail = @($bad | Where-Object { $_.Err -match 'MFA|multi-factor|strong authentication' })
+    if ($mfaFail.Count -ge 3) { Finding 'medium' 'Sign-ins' "$($mfaFail.Count) sign-ins stopped at MFA (someone may have the password)" "" }
+}
+
+# ------------------------------------------------------------------ Entra audit: MFA methods, password, consents (free tier keeps 7 days, P1 30)
+$DirAudit = @()
+try {
+    $f = [uri]::EscapeDataString("activityDateTime ge $sinceIso and targetResources/any(t:t/id eq '$uid')")
+    $raw = Get-GraphAll ("v1.0/auditLogs/directoryAudits?`$filter=$f&`$top=200") 500
+    $DirAudit = @(foreach ($a in $raw) { [pscustomobject]@{ T = "$($a.activityDateTime)"; Act = "$($a.activityDisplayName)"; By = "$(if ($a.initiatedBy.user.userPrincipalName) { $a.initiatedBy.user.userPrincipalName } else { $a.initiatedBy.app.displayName })"; Ip = "$($a.initiatedBy.user.ipAddress)"; Result = "$($a.result)"; Cat = "$($a.category)" } })
+    $reg = @($DirAudit | Where-Object { $_.Act -match 'security info|authentication method|StrongAuthentication' -and $_.Act -notmatch 'deleted|removed' })
+    if ($reg.Count) { Finding 'medium' 'MFA' "$($reg.Count) MFA / security-info change(s)" ((@($reg | Select-Object -First 4 | ForEach-Object { "$($_.Act) $(([datetime]$_.T).ToLocalTime().ToString('g'))$(if ($_.Ip) { " from $($_.Ip)" })" })) -join '; ') }
+    $cons = @($DirAudit | Where-Object { $_.Act -match 'Consent to application|Add delegated permission grant|Add app role assignment grant to user' })
+    if ($cons.Count) { Finding 'high' 'Apps' "$($cons.Count) app consent(s) by / for this user in the period" ((@($cons | Select-Object -First 4 | ForEach-Object { "$($_.Act) $(([datetime]$_.T).ToLocalTime().ToString('g'))" })) -join '; ') }
+    $pw = @($DirAudit | Where-Object { $_.Act -match 'password' })
+    if ($pw.Count) { Finding 'info' 'Account' "$($pw.Count) password event(s)" ((@($pw | Select-Object -First 3 | ForEach-Object { "$($_.Act) by $($_.By)" })) -join '; ') }
+} catch { Fail "Entra audit log: $($_.Exception.Message)" }
+
+# ------------------------------------------------------------------ MFA methods now
+$Methods = @()
+try {
+    $raw = Get-GraphAll "v1.0/users/$uid/authentication/methods" 50
+    $Methods = @(foreach ($m in $raw) { $ty = "$($m.'@odata.type')" -replace '#microsoft.graph.', '' -replace 'AuthenticationMethod$', ''
+        [pscustomobject]@{ Type = $ty; Name = "$(if ($m.displayName) { $m.displayName } elseif ($m.phoneNumber) { $m.phoneNumber } elseif ($m.emailAddress) { $m.emailAddress } else { '' })"; Created = "$($m.createdDateTime)" } })
+    foreach ($m in $Methods) { try { if ($m.Created -and ([datetime]$m.Created).ToUniversalTime() -gt $since) { Finding 'medium' 'MFA' "New sign-in method: $($m.Type) $($m.Name)" "added $(([datetime]$m.Created).ToLocalTime().ToString('g'))" } } catch { } }
+    if (-not @($Methods | Where-Object { $_.Type -ne 'password' }).Count) { Finding 'medium' 'MFA' 'No MFA method registered (password only)' '' }
+} catch { Fail "MFA methods: $($_.Exception.Message)" }
+
+# ------------------------------------------------------------------ app consents (delegated grants)
+$Apps = @()
+try {
+    $gr = Get-GraphAll "v1.0/users/$uid/oauth2PermissionGrants" 100; $spn = @{}
+    foreach ($g in $gr) { $cid = "$($g.clientId)"; if (-not $spn[$cid]) { try { $sp = Invoke-MgGraphRequest GET ("v1.0/servicePrincipals/$cid" + '?$select=displayName,appOwnerOrganizationId,publisherName'); $spn[$cid] = $sp } catch { $spn[$cid] = @{ displayName = $cid } } }
+        $sp = $spn[$cid]; $ms = ("$($sp.appOwnerOrganizationId)" -in 'f8cdef31-a31e-4b4a-93e4-5f571e91255a', '72f988bf-86f1-41af-91ab-2d7cd011db47')
+        $Apps += [pscustomobject]@{ Name = "$($sp.displayName)"; Publisher = "$($sp.publisherName)"; Scopes = "$($g.scope)".Trim(); Microsoft = $ms } }
+    foreach ($a in $Apps) { if (-not $a.Microsoft -and $a.Scopes -match '(?i)Mail\.(Read|ReadWrite|Send)|full_access_as_user|EWS\.AccessAsUser|MailboxSettings\.ReadWrite|Files\.ReadWrite\.All') { Finding 'medium' 'Apps' "Third-party app with mail / file access: $($a.Name)" $a.Scopes } }
+} catch { Fail "app consents: $($_.Exception.Message)" }
+
+# ------------------------------------------------------------------ risky user (Entra ID P2)
+$Risk = ''
+try { $r = Invoke-MgGraphRequest GET "v1.0/identityProtection/riskyUsers/$uid"; $Risk = "$($r.riskLevel) / $($r.riskState)"; if ("$($r.riskLevel)" -in 'medium', 'high' -and "$($r.riskState)" -match 'atRisk|confirmedCompromised') { Finding 'high' 'Risk' "Microsoft rates this user $($r.riskLevel) risk ($($r.riskState))" "$($r.riskDetail)" } }
+catch { if ("$($_.Exception.Message)" -notmatch 'NotFound|not found|404') { $Risk = 'not available (needs Entra ID P2)' } else { $Risk = 'none' } }
+
+# ------------------------------------------------------------------ Exchange: forwarding, rules, permissions
+$Forward = [ordered]@{ Smtp = ''; Addr = ''; Deliver = $false }; $Rules = @(); $Perms = @()
+if ($exo) {
+    try {
+        $mb = Get-Mailbox -Identity $User -ErrorAction Stop
+        $Forward.Smtp = "$($mb.ForwardingSmtpAddress)"; $Forward.Addr = "$($mb.ForwardingAddress)"; $Forward.Deliver = [bool]$mb.DeliverToMailboxAndForward
+        if ($Forward.Smtp) { Finding $(if (Test-External $Forward.Smtp) { 'high' } else { 'medium' }) 'Forwarding' "Mailbox forwards to $($Forward.Smtp -replace '^smtp:', '')" $(if ($Forward.Deliver) { 'keeps a copy' } else { 'NO copy kept in the mailbox' }) }
+        if ($Forward.Addr) { Finding 'medium' 'Forwarding' "Mailbox forwards to $($Forward.Addr) (internal / contact)" '' }
+    } catch { Fail "mailbox: $($_.Exception.Message)" }
+    try {
+        $kw = '(?i)invoice|payment|wire|ach|bank|remit|paypal|venmo|zelle|w-?2|payroll|direct deposit|password|security|alert|verify|phish|hack|compromis|spam|unusual|sign.?in|docusign|sharepoint|onedrive'
+        foreach ($r in @(Get-InboxRule -Mailbox $User -IncludeHidden -ErrorAction Stop)) {
+            if ("$($r.Name)" -match '^Junk E-mail Rule$|^Microsoft\.Exchange\.OOF') { continue }
+            $acts = @(); $sev = ''; $why = @()
+            $fw = @(@($r.ForwardTo) + @($r.RedirectTo) + @($r.ForwardAsAttachmentTo) | Where-Object { $_ } | ForEach-Object { "$_" })
+            if ($fw.Count) { $acts += "forward/redirect to $($fw -join ', ')"; $ext = @($fw | Where-Object { "$_" -match '(?i)SMTP:([^\]\s"]+)' -and (Test-External $Matches[1]) }); if ($ext.Count) { $sev = 'high'; $why += 'forwards outside the company' } else { $sev = 'medium'; $why += 'forwards mail' } }
+            if ($r.DeleteMessage) { $acts += 'delete'; if (-not $sev) { $sev = 'medium' }; $why += 'deletes mail' }
+            if ($r.SoftDeleteMessage) { $acts += 'soft-delete'; if (-not $sev) { $sev = 'medium' } }
+            if ("$($r.MoveToFolder)") { $acts += "move to $($r.MoveToFolder)"; if ("$($r.MoveToFolder)" -match '(?i)RSS|Conversation History|Archive|Deleted Items|Junk|Notes|Sync Issues|Clutter') { if (-not $sev) { $sev = 'medium' }; $why += "moves to $($r.MoveToFolder)" } }
+            if ($r.MarkAsRead) { $acts += 'mark as read' }
+            $cond = @(); foreach ($p in 'SubjectContainsWords', 'SubjectOrBodyContainsWords', 'BodyContainsWords', 'From', 'FromAddressContainsWords', 'SenderAddressContainsWords') { $v = @($r.$p | Where-Object { $_ }); if ($v.Count) { $cond += "$p=" + ($v -join '|') } }
+            $ctext = $cond -join '; '
+            if ($ctext -match $kw -and ($r.DeleteMessage -or $r.SoftDeleteMessage -or "$($r.MoveToFolder)" -or $r.MarkAsRead)) { $sev = 'high'; $why += 'hides mail about payments / security / sign-ins' }
+            if ("$($r.Name)" -match '^[\W_]{1,4}$|^.{1,2}$') { if ($sev -ne 'high') { $sev = 'medium' }; $why += 'odd rule name' }
+            $Rules += [pscustomobject]@{ Name = "$($r.Name)"; Enabled = [bool]$r.Enabled; Actions = ($acts -join '; '); Conditions = $ctext; Flag = $sev; Why = ($why -join ', ') }
+            if ($sev) { Finding $sev 'Inbox rules' "Rule '$($r.Name)': $($why -join ', ')" "$(if ($r.Enabled) { 'enabled' } else { 'disabled' }) - $($acts -join '; ')$(if ($ctext) { " - when $ctext" })" }
+        }
+    } catch { Fail "inbox rules: $($_.Exception.Message)" }
+    try {
+        foreach ($p in @(Get-MailboxPermission -Identity $User -ErrorAction Stop | Where-Object { -not $_.IsInherited -and "$($_.User)" -notmatch '^NT AUTHORITY|^S-1-5|SELF$' })) { $Perms += [pscustomobject]@{ Who = "$($p.User)"; Rights = ($p.AccessRights -join ', ') } }
+        foreach ($p in @(Get-RecipientPermission -Identity $User -ErrorAction Stop | Where-Object { "$($_.Trustee)" -notmatch '^NT AUTHORITY|SELF$' })) { $Perms += [pscustomobject]@{ Who = "$($p.Trustee)"; Rights = 'SendAs' } }
+    } catch { Fail "permissions: $($_.Exception.Message)" }
+}
+
+# ------------------------------------------------------------------ message trace: what the user sent (max 10 days)
+$Trace = [ordered]@{ Days = [Math]::Min($Days, 10); Total = 0; External = 0; Recipients = 0; PerDay = @(); TopSubjects = @(); TopRecipients = @() }
+if ($exo) {
+    try {
+        $st = (Get-Date).AddDays(-[Math]::Min($Days, 10)); $all = New-Object System.Collections.Generic.List[object]
+        $cmd = if (Get-Command Get-MessageTraceV2 -ErrorAction SilentlyContinue) { 'v2' } else { 'v1' }
+        if ($cmd -eq 'v2') { $pg = @(Get-MessageTraceV2 -SenderAddress $User -StartDate $st -EndDate (Get-Date) -ResultSize 5000 -ErrorAction Stop); foreach ($x in $pg) { $all.Add($x) } }
+        else { for ($p = 1; $p -le 5; $p++) { $pg = @(Get-MessageTrace -SenderAddress $User -StartDate $st -EndDate (Get-Date) -PageSize 5000 -Page $p -ErrorAction Stop); foreach ($x in $pg) { $all.Add($x) }; if ($pg.Count -lt 5000) { break } } }
+        $Trace.Total = $all.Count
+        $ext = @($all | Where-Object { Test-External "$($_.RecipientAddress)" }); $Trace.External = $ext.Count
+        $Trace.Recipients = @($all | Select-Object -ExpandProperty RecipientAddress -Unique).Count
+        $Trace.PerDay = @($all | Group-Object { ([datetime]$_.Received).ToLocalTime().ToString('yyyy-MM-dd') } | Sort-Object Name | ForEach-Object { [ordered]@{ D = $_.Name; N = $_.Count; X = @($_.Group | Where-Object { Test-External "$($_.RecipientAddress)" }).Count } })
+        $Trace.TopSubjects = @($all | Group-Object Subject | Sort-Object Count -Descending | Select-Object -First 6 | ForEach-Object { [ordered]@{ S = "$($_.Name)"; N = $_.Count } })
+        $Trace.TopRecipients = @($ext | Group-Object { "$($_.RecipientAddress)".ToLower() } | Sort-Object Count -Descending | Select-Object -First 6 | ForEach-Object { [ordered]@{ R = $_.Name; N = $_.Count } })
+        $counts = @($Trace.PerDay | ForEach-Object { [int]$_.N }); $xs = @($Trace.PerDay | ForEach-Object { [int]$_.X })
+        if ($counts.Count) {
+            $sorted = @($counts | Sort-Object); $med = $sorted[[int][Math]::Floor($sorted.Count / 2)]; $mx = ($counts | Measure-Object -Maximum).Maximum; $mxX = ($xs | Measure-Object -Maximum).Maximum
+            $day = @($Trace.PerDay | Sort-Object { [int]$_.N } -Descending)[0]
+            if ($mxX -ge 150 -or ($mx -ge 100 -and $mx -ge 5 * [Math]::Max(1, $med))) { Finding 'high' 'Sent mail' "Sending spike: $mx messages on $($day.D) ($($day.X) external) - usual day about $med" ((@($Trace.TopSubjects | Select-Object -First 2 | ForEach-Object { "'$($_.S)' x$($_.N)" })) -join '; ') }
+            elseif ($mx -ge 50 -and $mx -ge 3 * [Math]::Max(1, $med)) { Finding 'medium' 'Sent mail' "More mail than usual: $mx messages on $($day.D) - usual day about $med" '' }
+        }
+        $sameSubj = @($Trace.TopSubjects | Where-Object { [int]$_.N -ge 50 })
+        foreach ($s in $sameSubj) { Finding 'medium' 'Sent mail' "Same subject sent $($s.N) times: '$($s.S)'" '' }
+    } catch { Fail "message trace: $($_.Exception.Message)" }
+}
+
+# ------------------------------------------------------------------ unified audit log: what was done as this user
+$AuditOut = [ordered]@{ Total = 0; Ops = @(); Ips = @(); Notable = @() }; $auditSignIns = @()
+if ($exo) {
+    try {
+        $recs = New-Object System.Collections.Generic.List[object]; $sid = [guid]::NewGuid().ToString()
+        for ($i = 0; $i -lt 10; $i++) { $pg = @(Search-UnifiedAuditLog -StartDate $since.ToLocalTime() -EndDate (Get-Date) -UserIds $User -SessionId $sid -SessionCommand ReturnLargeSet -ResultSize 5000 -ErrorAction Stop); foreach ($x in $pg) { $recs.Add($x) }; if ($pg.Count -lt 5000) { break } }
+        $AuditOut.Total = $recs.Count
+        $parsed = @(foreach ($r in $recs) { $d = $null; try { $d = "$($r.AuditData)" | ConvertFrom-Json } catch { }
+            [pscustomobject]@{ T = "$($r.CreationDate)"; Op = "$($r.Operations)"; Ip = "$(if ($d) { ("$($d.ClientIP)$($d.ClientIPAddress)" -replace '^\[|\]:\d+$|:\d+$', '') })"; D = $d } })
+        $AuditOut.Ops = @($parsed | Group-Object Op | Sort-Object Count -Descending | Select-Object -First 15 | ForEach-Object { [ordered]@{ Op = $_.Name; N = $_.Count } })
+        $AuditOut.Ips = @($parsed | Where-Object { $_.Ip -and $_.Ip -ne '<null>' } | Group-Object Ip | Sort-Object Count -Descending | Select-Object -First 15 | ForEach-Object { [ordered]@{ Ip = $_.Name; N = $_.Count; Last = "$(@($_.Group | Sort-Object { [datetime]$_.T } -Descending)[0].T)" } })
+        $notable = @($parsed | Where-Object { $_.Op -match '^(New-InboxRule|Set-InboxRule|UpdateInboxRules|Set-Mailbox|Add-MailboxPermission|Add-RecipientPermission|Set-OwaMailboxPolicy|New-TransportRule|Set-MailboxJunkEmailConfiguration|HardDelete|AddFolderPermissions|Consent to application|Add OAuth2PermissionGrant)$' })
+        $AuditOut.Notable = @($notable | Sort-Object { [datetime]$_.T } -Descending | Select-Object -First 25 | ForEach-Object { $p = ''; try { $p = (@($_.D.Parameters | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join '; ') } catch { }; [ordered]@{ T = $_.T; Op = $_.Op; Ip = $_.Ip; Detail = $(if ($p.Length -gt 300) { $p.Substring(0, 300) + '...' } else { $p }) } })
+        $ruleOps = @($notable | Where-Object { $_.Op -match 'InboxRule' }); if ($ruleOps.Count) { Finding 'medium' 'Audit log' "$($ruleOps.Count) inbox rule change(s) in the period" ((@($ruleOps | Select-Object -First 3 | ForEach-Object { "$($_.Op) $(([datetime]$_.T).ToString('g')) from $($_.Ip)" })) -join '; ') }
+        $fwdOps = @($notable | Where-Object { $_.Op -eq 'Set-Mailbox' -and "$(@($_.D.Parameters | ForEach-Object { $_.Name }) -join ' ')" -match 'Forwarding' }); if ($fwdOps.Count) { Finding 'high' 'Audit log' "Mailbox forwarding changed $($fwdOps.Count)x in the period" ((@($fwdOps | Select-Object -First 2 | ForEach-Object { "$(([datetime]$_.T).ToString('g')) from $($_.Ip)" })) -join '; ') }
+        $permOps = @($notable | Where-Object { $_.Op -match 'Permission' }); if ($permOps.Count) { Finding 'medium' 'Audit log' "$($permOps.Count) mailbox permission change(s)" '' }
+        $hd = @($parsed | Where-Object { $_.Op -match 'HardDelete|SoftDelete|MoveToDeletedItems' }).Count; if ($hd -ge 200) { Finding 'medium' 'Audit log' "$hd mail deletions (mass delete?)" '' }
+        $dl = @($parsed | Where-Object { $_.Op -match 'FileDownloaded|FileSyncDownloadedFull' }).Count; if ($dl -ge 300) { Finding 'medium' 'Audit log' "$dl file downloads from OneDrive / SharePoint" '' }
+        if ($SignInSrc -eq 'audit') {
+            $auditSignIns = @($parsed | Where-Object { $_.Op -in 'UserLoggedIn', 'UserLoginFailed' } | ForEach-Object { [pscustomobject]@{ T = $_.T; Ip = $_.Ip; Country = ''; City = ''; State = ''; App = "$($_.D.ApplicationId)"; Client = "$($_.D.ExtendedProperties | Where-Object { $_.Name -eq 'UserAgent' } | Select-Object -ExpandProperty Value -First 1)"; Ok = ($_.Op -eq 'UserLoggedIn'); Err = "$($_.D.LogonError)"; Risk = ''; Os = ''; Browser = ''; Ca = '' } })
+            $SignIns = $auditSignIns
+            $ipsOk = @($auditSignIns | Where-Object Ok | Group-Object Ip); $badN = @($auditSignIns | Where-Object { -not $_.Ok }).Count
+            if ($ipsOk.Count -ge 6) { Finding 'info' 'Sign-ins' "Signed in from $($ipsOk.Count) different IP addresses (no country data without Entra ID P1 - check them)" ((@($ipsOk | Sort-Object Count -Descending | Select-Object -First 6 | ForEach-Object { "$($_.Name) x$($_.Count)" })) -join ', ') }
+            if ($badN -ge 20) { Finding 'medium' 'Sign-ins' "$badN failed sign-ins in the audit log" '' }
+        }
+    } catch { Fail "unified audit log: $($_.Exception.Message) (is auditing on? Tier 1 baseline E1)" }
+}
+
+# ------------------------------------------------------------------ verdict
+$hi = @($Find | Where-Object { $_.Sev -eq 'high' }).Count; $md = @($Find | Where-Object { $_.Sev -eq 'medium' }).Count
+$score = 3 * $hi + $md
+$Verdict = if ($hi -ge 1) { 'likely' } elseif ($score -ge 2) { 'suspicious' } else { 'clean' }
+$vText = @{ likely = 'LIKELY COMPROMISED'; suspicious = 'SUSPICIOUS - review the findings'; clean = 'NO SIGNS OF COMPROMISE FOUND' }[$Verdict]
+Log "Verdict: $vText ($hi high, $md medium finding(s); $($Errs.Count) part(s) could not be read)" $(if ($Verdict -eq 'likely') { 'Red' } elseif ($Verdict -eq 'suspicious') { 'Yellow' } else { 'Green' })
+$Find | Export-Csv -LiteralPath (Join-Path $OutDir 'findings.csv') -NoTypeInformation -Encoding UTF8
+@($SignIns) | Export-Csv -LiteralPath (Join-Path $OutDir 'signins.csv') -NoTypeInformation -Encoding UTF8
+if ($JsonOut) {
+    $sevOrder = @{ high = 0; medium = 1; info = 2 }
+    $res = [ordered]@{ V = 1; Version = $Version; Tenant = $tenantName; TenantId = $tenantId; By = $me; Done = (Get-Date).ToString('s'); Days = $Days
+        User = $UserInfo; Verdict = $Verdict; VerdictText = $vText; High = $hi; Medium = $md
+        Findings = @($Find | Sort-Object { $sevOrder[$_.Sev] } | ForEach-Object { [ordered]@{ Sev = $_.Sev; Area = $_.Area; Title = $_.Title; Detail = $_.Detail } })
+        SignInSrc = $SignInSrc; SignInCount = @($SignIns).Count; SignInOk = @($SignIns | Where-Object Ok).Count
+        SignIns = @($SignIns | Sort-Object { try { [datetime]$_.T } catch { [datetime]::MinValue } } -Descending | Select-Object -First 80 | ForEach-Object { [ordered]@{ T = $_.T; Ip = $_.Ip; Loc = (@($_.City, $_.State, $_.Country) | Where-Object { $_ }) -join ', '; App = $_.App; Client = $_.Client; Ok = [bool]$_.Ok; Err = $_.Err } })
+        Countries = @(@($SignIns | Where-Object { $_.Ok -and $_.Country }) | Group-Object Country | Sort-Object Count -Descending | ForEach-Object { [ordered]@{ C = $_.Name; N = $_.Count } })
+        Rules = @($Rules | ForEach-Object { [ordered]@{ Name = $_.Name; Enabled = $_.Enabled; Actions = $_.Actions; Conditions = $_.Conditions; Flag = $_.Flag; Why = $_.Why } })
+        Forward = $Forward; Perms = @($Perms | ForEach-Object { [ordered]@{ Who = $_.Who; Rights = $_.Rights } })
+        Methods = @($Methods | ForEach-Object { [ordered]@{ Type = $_.Type; Name = $_.Name; Created = $_.Created } })
+        DirAudit = @($DirAudit | Select-Object -First 40 | ForEach-Object { [ordered]@{ T = $_.T; Act = $_.Act; By = $_.By; Ip = $_.Ip; Result = $_.Result } })
+        Apps = @($Apps | ForEach-Object { [ordered]@{ Name = $_.Name; Publisher = $_.Publisher; Scopes = $_.Scopes; Microsoft = $_.Microsoft } })
+        Risk = $Risk; Trace = $Trace; Audit = $AuditOut; Errors = @($Errs) }
+    $res | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $JsonOut -Encoding UTF8
+}
+if ($exo) { try { Disconnect-ExchangeOnline -Confirm:$false | Out-Null } catch { } }; $script:GraphToken = ''
+Log "Files: $OutDir" 'Cyan'
+'@
+
 # ======================= Invoke-DomainImpersonationCheck.ps1 =======================
 $Script:Payloads['Invoke-DomainImpersonationCheck'] = @'
 <#
@@ -28227,12 +28581,11 @@ try {
 
 #endregion
 
-
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDAPBmjqV6iSVAm
-# W1TSTLj9SV4ClbiSOJOlEdb/WGff16CCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAzzkX40RV+rn1+
+# 6k9wFTTKyVLLskNfxJxTWmJC/J/T4qCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -28369,33 +28722,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCCqKk18aV9r+WkrD4PHxfUm1gIOzpnHh1YUtgDourpJZTANBgkqhkiG9w0BAQEF
-# AASCAgBDHE/9kZ0A+sbSTnf0vQADk57mayTEmmJv4Csl3obiQt9t0KEeTy8D/d7N
-# HP8SsWRKbLwqt6he+4B/2h3FoOtPS6jXoCDfPVTlZO0ZjOyALZdrZkIDbo4H3ZH+
-# BE2a2UMKqFq0PtKwXE+eMfpWzhIvYAtBFwFimrqG9iS1CZS5B0b4VwDYDFM6dW6A
-# ds9pmRcDuM/TkH4zFiUKS6MaaORs5+hIAVaNcEJD3VpaKl16Q9O7Xh9CJAG1Oa18
-# foOxmKIu4CNHA8CBc5SD1DGZ6UnChWa+oC0EbreLkyIly0EfC/XhuBJWcJIgcwbj
-# L2fGYKu7IMLG7W0+PmgcWANnHQLciTRPs6/3QDnKMwMmo2mOB6ZzJ4BxheuUykxa
-# JkxL5zhaoTP299cu6NFVdgmy5fxSeeBaEofgZzMJwITkhXWT6sB0EmcGfYoNMBFW
-# cdo1KQc8Af3nSues+ED7C/oWsjXgLAAEACyRIWyt1/CB0zrx+YVCmIO8Ul2NWoSi
-# t1JBNKCQG+bStrKjyZX7NUKErDjcTvbersOwg+gDy4H4mloTcCmGv8JDkfoDtZPE
-# nP+qfyBhE5zewyYpqFBvebr365J5um15lIskpk8Tx5N8EoBwc+oWSgvB1sfkdMjX
-# g2j5IjJsf9tle7D6/Q805Srj0xMU53mGKUGoNNv0CO0gUb/NeaGCAyYwggMiBgkq
+# BCCrWSxFpjhyQL6T2Wvy7vTh4es6aIo+xURyRzGBx+2JvzANBgkqhkiG9w0BAQEF
+# AASCAgAIQeDzMurQCmVDXIkKAckFN4Nah0DoC23vI60cfH6Mv3ZafyYKafloKAzD
+# iHiZ67I/3nadVy+jS88KSMUYKbEeauI5MLKSkAMEaG9B8SQB9sPM/cnRh41CwNKS
+# Stgk7UF2a/6r73NNSFSmBeqnOAOMZPGKWiQfHoDxeSLlycXhA7+jZQraafDR8Abo
+# Ky+ZaLp4G78Vk25REmGPInpKg3u6hmW+avI2qK+45sKjaFLUqa2leuG87VLY9PVe
+# kP8vKu8WOzLT00GkEy2R6d7+KCCAdMM4C2OXNwcZ7OBmyezFHXGFZmGGyStxRvXl
+# lFmZbGSClb+FYe1Q1unFuUWNEGJhulkuxkdbWcAdij/C3iZudJwKsmdfZqsYVZYI
+# 4pxh0b0bfjsMMHPt856/h7k4o+um0whjYkm0+bamLbmLgvkK+brkN8lu5sA7DGHn
+# jtwqEPIqGDEdzRVjTVQa5BBgLG9hzuVqq2GbL70zUxqYFHZxZ0d5pFgHTcdABBQt
+# xixvBPsMYwFE/FkRNLF84gJd3Pb7HPXTIiFqNSNOk2BinbH1NaZqDBRmVWayorYG
+# 5PDwvqwXMMMcgpWzyVO96cCFJLCn7Y1XBM1Tw+oK0aVyDxzgp/lj7yiSwEnObQGY
+# pKSJYm9+oy+rnzNOe6ab2L3clvbpU4eCA//U5tOy4QQ4UBHxcKGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMTUxNDAyMTBaMC8GCSqGSIb3DQEJBDEiBCATaGBk
-# NTt08mqhu5DI5QnVRGWwElLrA92QYaVRDLjgPjANBgkqhkiG9w0BAQEFAASCAgB3
-# SWUkaECtbAlzuyHifauXXMlgWhJoesLk90J1jqegFi7oYIt3KntoHuSk0llmz+GI
-# +F89cOfmss2h6XNTVpwQflbPUprLWVZjcSZATFphRbAa4uDxLGs+RPG00zK4Ah37
-# 0DIH6hMv3rDe2nAG0bUm1hP8flc7puGtLJ7QoMYP9sBzUqd6t1NtE6t/Up4Th6E2
-# 6yx5v23JW5uHCwMDhW8CzJndF7p+3X3Z89ukZQ+e9VSYcOAKlVZ/jRTeNP3zWjYK
-# FgjkjVcbie/JTg8zOqnzjB6ZU51NMM6Fgp/JoysOOmmaW2AYjPzCt43H5pldgchV
-# lCjg+z/pMQxeHjWQK2nuF+CIeC305LNYdacF5L1mmcJuYu0Gs77f711/TR7zSh6i
-# CQliflMbqE9XXy5ZuhgKdgux9zwaVlZYmFu32Nsl1EMH1K1WqGG+4PxdONK4kRO8
-# e32o22j85L4YB0AwUCwzokALpmy643tWys6AqXCysg+mr9EOWMxOqyMbk7TVsjs4
-# YijgajOLobYwaI0mkB+TWv/iXR0ajD9QmOoL/UxI7WYD4YYOnWAVJj3qSK+8ZsO9
-# dzkFqcWr1TJLcxguMPhmnqdexFr+x4P8+6rOh0W6zx2i1rbNYrrmsUAaOJXQFHGf
-# OU9W27/FS1DLpsaSy8/ANOphL93AiS85u5cJFglgzg==
+# CSqGSIb3DQEJBTEPFw0yNjEyMjEyMTMyMTJaMC8GCSqGSIb3DQEJBDEiBCDg6BQ8
+# CB4J7F2lKeSvcOmlrtSpg123ToyKqHYCABRK7DANBgkqhkiG9w0BAQEFAASCAgAu
+# 9F1Y2NgM21L49j9Q+8IJuLkorQ0+gK/xnF0f/SOxa3OCspAMn3w2aQOEroPY7HYo
+# q0MZ/gpB0og1T8BuHBQaUIOhWy1fVM3IbIG6CeUX1i677B8B11VDru5+68Uocz0k
+# lUBduMyyoIl43/AvqU2kq47/OonUajXSZAZVpFFLI3EFlQQl1Y6cry0+TAMX8Doa
+# vgG1WsHcd5X0XF3+S2hx0nCGHW8+ZxqDHVIVuxtuvmARilEqZ4Yr2xpRqZE72atW
+# Plj4MZch1XPYr8sylizBPX8fAGRLtngjkUv/7R3HnPEZf+LgwHiZjZqRlkcbu9q8
+# VdfO581Dm756miu8oPa92yJp6pVTlcpkKZuR8sFO4vXo9p8jex/nC1mqTR3JkhbL
+# uW11Erxi2VcCU4tyETHGRv6MDX6TM3X1uBZjPWcKYwLpvCNBShTP+ECuvbcmXGdD
+# Rdglge4e7hwGQVrTsTSfwKu87Ir7ujJqP9miZMC8qRA4dFYpyUigmFXGJWqOqQOe
+# DqoO7Ku99HSZ2gmamgDLZgBBIEbhtMrmOOULa1SXJkK/9XLAcb2LSA+eXi2ZIV5i
+# Qwqm1xycvdXmMdTnebZRyS7x2HYsagUVXDnlVe0FQV+d5NgZdQ8K4katbaze6nWD
+# I3Rofmdj3c4jz/sK41J5c4RiVPen/CPhx1Cmt67MdA==
 # SIG # End signature block

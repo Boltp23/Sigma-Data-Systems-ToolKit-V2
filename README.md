@@ -2,7 +2,7 @@
 
 *Prepared by [Sigma Data Systems Inc.](https://sigmadatainc.com/)*
 
-<!-- AUTO-VERSION -->**Current version: v2.0.11** | 150 options | updated 2026-12-18<!-- /AUTO-VERSION -->
+<!-- AUTO-VERSION -->**Current version: v2.0.11** | 151 options | updated 2026-12-21<!-- /AUTO-VERSION -->
 
 ```
   _____ _____ _____ __  __            _____       _______
@@ -14,7 +14,7 @@
 ```
 
 One PowerShell file you can copy to any Windows workstation or server and run.
-It opens a numbered menu of **150 diagnostics, fixes, Microsoft 365 and deployment tasks** for MSP / IT support work.
+It opens a numbered menu of **151 diagnostics, fixes, Microsoft 365 and deployment tasks** for MSP / IT support work.
 Each option either checks something and writes a report, or makes a fix after asking you to confirm.
 
 - **One file, nothing to install.** 36 longer scripts (plus 2 data files) are built into the file as plain, readable text.
@@ -92,7 +92,7 @@ The home screen shows the banner, a line about the machine (host, domain, OS, ad
 | Type | Does |
 |---|---|
 | A section letter (`A`, `C`, `D`...) | Open that section |
-| Any option number (`1`-`150`) | Run that option directly, from any screen |
+| Any option number (`1`-`151`) | Run that option directly, from any screen |
 | `ALL` | List every option |
 | `B` | Back to the section list |
 | `O` | Change the output folder |
@@ -110,7 +110,7 @@ Any option marked `[!]` stops and asks you to **type `YES`** (capitals) before i
 ## All options
 
 <!-- AUTO-OPTIONS:START -->
-<details><summary><b>Quick index of all 150 options</b> (auto-generated from the script, 2026-12-18)</summary>
+<details><summary><b>Quick index of all 151 options</b> (auto-generated from the script, 2026-12-21)</summary>
 
 **A. SYSTEM HEALTH**
 
@@ -297,9 +297,10 @@ Any option marked `[!]` stops and asks you to **type `YES`** (capitals) before i
 145. M365: failed sign-in ALERT check - user + IP -> error codes -> verdict (Augmentt)
 146. M365 IR: Microsoft-Extractor-Suite (Invictus IR) - evidence triage, user or tenant
 147. M365 IR: Hawk - compromised user / tenant investigation
-148. M365 audit: CISA ScubaGear - SCuBA secure-baseline assessment (HTML)
-149. M365 audit: Maester - automated Entra / Exchange / CISA security tests (HTML)
-150. M365: domain impersonation / spoofing - headers, SPF/DMARC, look-alike domains, Direct Send
+148. M365 IR: Sigma mailbox compromise check - one user -> verdict + findings (read-only)
+149. M365 audit: CISA ScubaGear - SCuBA secure-baseline assessment (HTML)
+150. M365 audit: Maester - automated Entra / Exchange / CISA security tests (HTML)
+151. M365: domain impersonation / spoofing - headers, SPF/DMARC, look-alike domains, Direct Send
 
 </details>
 <!-- AUTO-OPTIONS:END -->
