@@ -2,7 +2,7 @@
 
 *Prepared by [Sigma Data Systems Inc.](https://sigmadatainc.com/)*
 
-<!-- AUTO-VERSION -->**Current version: v2.0.11** | 152 options | updated 2026-12-22<!-- /AUTO-VERSION -->
+<!-- AUTO-VERSION -->**Current version: v2.0.12** | 152 options | updated 2026-12-22<!-- /AUTO-VERSION -->
 
 ```
   _____ _____ _____ __  __            _____       _______
