@@ -27764,7 +27764,7 @@ param(
     [switch]$Noc
 )
 $ErrorActionPreference = 'Stop'
-$Version = '2026.12.22.2'
+$Version = '2026.12.22.4'
 $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $OutDir = Join-Path $OutRoot $Stamp; New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $LogFile = Join-Path $OutDir 'log.txt'
@@ -28041,21 +28041,23 @@ switch ($Mode) {
             Step '1/2 Disable SYSVOL replication (authoritative)'
             $at = Get-Date
             Set-ADObject $sub -Replace @{ 'msDFSR-Enabled' = $false; 'msDFSR-Options' = 1 }; $disabled = $true
-            Invoke-OnDc $t { Restart-Service DFSR -Force; Start-Sleep -Seconds 5; $null = dfsrdiag pollad 2>&1 }
-            $ev = Wait-DfsrEvent $t @(4114) $at ([Math]::Min($WaitMinutes, 10))
+            Invoke-OnDc $t { Restart-Service DFSR -Force; Start-Sleep -Seconds 5; if (Get-Command dfsrdiag -ErrorAction SilentlyContinue) { $null = dfsrdiag pollad 2>&1 } else { try { $null = Invoke-CimMethod -Namespace root\microsoftdfs -ClassName DfsrConfig -MethodName PollDsNow -ErrorAction Stop } catch { } } }
+            $ev = @(Wait-DfsrEvent $t @(4114) $at ([Math]::Min($WaitMinutes, 10)))
             if ($ev.Count) { Log "4114 at $($ev[0].TimeCreated) - SYSVOL replication disabled." 'Green' } else { Log 'No 4114 within the wait - enabling again anyway (never leave SYSVOL disabled).' 'Yellow' }
         } finally {
             if ($disabled) {
                 Step '2/2 Enable SYSVOL replication (this DC is the master copy)'
                 $at2 = Get-Date
                 Set-ADObject $sub -Replace @{ 'msDFSR-Enabled' = $true }
-                Invoke-OnDc $t { Restart-Service DFSR -Force; Start-Sleep -Seconds 5; $null = dfsrdiag pollad 2>&1 }
+                Invoke-OnDc $t { Restart-Service DFSR -Force; Start-Sleep -Seconds 5; if (Get-Command dfsrdiag -ErrorAction SilentlyContinue) { $null = dfsrdiag pollad 2>&1 } else { try { $null = Invoke-CimMethod -Namespace root\microsoftdfs -ClassName DfsrConfig -MethodName PollDsNow -ErrorAction Stop } catch { } } }
             }
         }
-        $ev = Wait-DfsrEvent $t @(4602) $at2 ([Math]::Min($WaitMinutes, 10))
+        $ev = @(Wait-DfsrEvent $t @(4602) $at2 ([Math]::Min($WaitMinutes, 10)))
         Start-Sleep -Seconds 5; $sh = Test-Shares $t
         if ($ev.Count) { Log "4602 at $($ev[0].TimeCreated) - SYSVOL initialized authoritatively on $t." 'Green'; Set-NocResult 'DONE' "authoritative sync done (4602 at $($ev[0].TimeCreated.ToString('g')))$(if (-not $sh) { ' - but SYSVOL / NETLOGON not shared yet' }); SYSVOL backup in C:\temp\SYSVOL-backup-$Stamp" }
-        else { Log 'No 4602 yet - check the DFS Replication log on the DC (msDFSR-Enabled is TRUE again).' 'Yellow'; Set-NocResult 'FAILED' 'replication re-enabled but no event 4602 within 10 minutes - check the DFS Replication log on the DC' }
+        else { $x2 = Get-DcData $t
+            if ($x2.Ok -and $x2.RfState -eq 4) { Log "No 4602 seen, but DFSR reports SYSVOL state 4 (normal) on $t - replication is running again." 'Green'; Set-NocResult 'DONE' "SYSVOL replication normal again (DFSR state 4); SYSVOL backup in C:\temp\SYSVOL-backup-$Stamp" }
+            else { Log 'No 4602 yet - check the DFS Replication log on the DC (msDFSR-Enabled is TRUE again).' 'Yellow'; Set-NocResult 'FAILED' 'replication re-enabled but no event 4602 within 10 minutes - check the DFS Replication log on the DC' } }
         Log 'dcdiag DFSREvent keeps failing for 24 h because of the old 4012 events.' 'Cyan'
     }
 
@@ -28085,7 +28087,7 @@ switch ($Mode) {
                 try {
                     Step "$o - waiting for the scripts folder (up to $WaitMinutes min)"
                     $until = (Get-Date).AddMinutes($WaitMinutes); $there = $false
-                    while ((Get-Date) -lt $until) { $there = Invoke-OnDc $o { param($d) $null = dfsrdiag pollad 2>&1; Test-Path -LiteralPath $d -PathType Container } @($dir); if ($there) { break }; Start-Sleep -Seconds 20 }
+                    while ((Get-Date) -lt $until) { $there = Invoke-OnDc $o { param($d) if (Get-Command dfsrdiag -ErrorAction SilentlyContinue) { $null = dfsrdiag pollad 2>&1 } else { try { $null = Invoke-CimMethod -Namespace root\microsoftdfs -ClassName DfsrConfig -MethodName PollDsNow -ErrorAction Stop } catch { } }; Test-Path -LiteralPath $d -PathType Container } @($dir); if ($there) { break }; Start-Sleep -Seconds 20 }
                     if (-not $there) { Log "$o has no scripts folder yet - DFSR has not copied it. Check replication to $o, then run -Mode RepairNetlogon -Target $o." 'Yellow'; continue }
                     $s2 = @(Invoke-OnDc $o { @(Get-SmbShare -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'NETLOGON' }).Count })
                     if (-not ($s2 | Select-Object -First 1)) { Invoke-OnDc $o { Restart-Service Netlogon -Force }; Start-Sleep -Seconds 10 }
@@ -28116,7 +28118,7 @@ switch ($Mode) {
         Confirm-Yes "Resume DFSR replication on $t for volume $g (event 2213 $($l['2213']))."
         $at = Get-Date
         Invoke-OnDc $t { param($g) $v = Get-CimInstance -Namespace root\microsoftdfs -ClassName DfsrVolumeConfig | Where-Object { "$($_.VolumeGuid)" -ieq $g } | Select-Object -First 1; if (-not $v) { throw "volume $g not found in DfsrVolumeConfig" }; Invoke-CimMethod -InputObject $v -MethodName ResumeReplication | Out-Null } @($g)
-        $ev = Wait-DfsrEvent $t @(2214) $at 5
+        $ev = @(Wait-DfsrEvent $t @(2214) $at 5)
         if ($ev.Count) { Log "Resumed - event 2214 at $($ev[0].TimeCreated)." 'Green'; Set-NocResult 'DONE' "replication resumed (event 2214 at $($ev[0].TimeCreated))" } else { Log 'No 2214 yet - check the DFS Replication log on the DC.' 'Yellow'; Set-NocResult 'FAILED' 'resume sent but no event 2214 within 5 minutes - check the DFS Replication log' }
         $null = Test-Shares $t
     }
@@ -28137,16 +28139,16 @@ switch ($Mode) {
         Step "1/2 Disable SYSVOL on $t"
         $at = Get-Date
         Set-ADObject $sub -Server $src -Replace @{ 'msDFSR-Enabled' = $false }
-        $null = repadmin /syncall $src /AdeP 2>&1; Invoke-OnDc $t { $null = dfsrdiag pollad 2>&1 }
-        $ev = Wait-DfsrEvent $t @(4114) $at $WaitMinutes
+        $null = repadmin /syncall $src /AdeP 2>&1; Invoke-OnDc $t { if (Get-Command dfsrdiag -ErrorAction SilentlyContinue) { $null = dfsrdiag pollad 2>&1 } else { try { $null = Invoke-CimMethod -Namespace root\microsoftdfs -ClassName DfsrConfig -MethodName PollDsNow -ErrorAction Stop } catch { } } }
+        $ev = @(Wait-DfsrEvent $t @(4114) $at $WaitMinutes)
         if (-not $ev.Count) { Log "No event 4114 on $t within $WaitMinutes min. It is safe to re-enable now: Set-ADObject '$sub' -Replace @{'msDFSR-Enabled'=`$true}" 'Red'; exit 1 }
         Log "4114 on $t at $($ev[0].TimeCreated) - SYSVOL disabled." 'Green'
         Step "2/2 Enable SYSVOL on $t (pulls a fresh copy from $src)"
         $at = Get-Date
         Set-ADObject $sub -Server $src -Replace @{ 'msDFSR-Enabled' = $true }
-        $null = repadmin /syncall $src /AdeP 2>&1; Invoke-OnDc $t { $null = dfsrdiag pollad 2>&1 }
-        $ev = Wait-DfsrEvent $t @(4604) $at $WaitMinutes
-        if ($ev.Count) { Log "4604 on $t at $($ev[0].TimeCreated) - SYSVOL initialized from $src." 'Green' } else { $e2 = Wait-DfsrEvent $t @(4614) $at 1; Log "$(if ($e2.Count) { "4614 seen (initial sync waiting for $src) but " })no 4604 within $WaitMinutes min - check that $src replicates, then run Diagnose again." 'Yellow' }
+        $null = repadmin /syncall $src /AdeP 2>&1; Invoke-OnDc $t { if (Get-Command dfsrdiag -ErrorAction SilentlyContinue) { $null = dfsrdiag pollad 2>&1 } else { try { $null = Invoke-CimMethod -Namespace root\microsoftdfs -ClassName DfsrConfig -MethodName PollDsNow -ErrorAction Stop } catch { } } }
+        $ev = @(Wait-DfsrEvent $t @(4604) $at $WaitMinutes)
+        if ($ev.Count) { Log "4604 on $t at $($ev[0].TimeCreated) - SYSVOL initialized from $src." 'Green' } else { $e2 = @(Wait-DfsrEvent $t @(4614) $at 1); Log "$(if ($e2.Count) { "4614 seen (initial sync waiting for $src) but " })no 4604 within $WaitMinutes min - check that $src replicates, then run Diagnose again." 'Yellow' }
         $null = Test-Shares $t
         Log 'dcdiag DFSREvent keeps failing for 24 h because of the old error events - run Diagnose again tomorrow.' 'Cyan'
     }
@@ -28188,7 +28190,7 @@ switch ($Mode) {
         Log "Global state set to $next - waiting for every DC (up to $WaitMinutes min)" 'Cyan'
         $until = (Get-Date).AddMinutes($WaitMinutes); $done = $false
         while ((Get-Date) -lt $until) {
-            $null = repadmin /syncall $Pdc /AdeP 2>&1; foreach ($dc in $DcNames) { try { Invoke-OnDc $dc { $null = dfsrdiag pollad 2>&1 } } catch { } }
+            $null = repadmin /syncall $Pdc /AdeP 2>&1; foreach ($dc in $DcNames) { try { Invoke-OnDc $dc { if (Get-Command dfsrdiag -ErrorAction SilentlyContinue) { $null = dfsrdiag pollad 2>&1 } else { try { $null = Invoke-CimMethod -Namespace root\microsoftdfs -ClassName DfsrConfig -MethodName PollDsNow -ErrorAction Stop } catch { } } } } catch { } }
             $ms = (dfsrmig /getmigrationstate 2>&1 | Out-String); if ($ms -match 'All domain controllers have migrated successfully') { $done = $true; break }
             Start-Sleep -Seconds 30
         }
@@ -29327,8 +29329,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC/zx+aGiO9xKzl
-# f5/LrWvPnzte/8fAhIVbiUZZU3zbJqCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBWuhJdn1XGNPSl
+# iIAX7/+lEe1YBYrkzZoZlMp0KvEz+KCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -29465,33 +29467,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCC/LSsBsrGdcuw2r52vmE2YcOz6JEMNpCzVZU6ewdMIHzANBgkqhkiG9w0BAQEF
-# AASCAgB7VIWlJcLoBhQ34XF0VWHZQpV618UhSiFF/kf+ca6QLmg6syWPSy/0euEG
-# PsVqrVipQtpvk1JwJWGBo5T60tqsyZtLZss0Lpyf2cK2XpwvPZUCZBD+Je+fJILE
-# gCLA8AUbL80uW1CxR4LOBO9XRcNsLq7iwt7UuVP52glWw4r3C4VgUVAXg8+ndXnI
-# P//nA+7s2UOPtrvsChjO8AF5KaVRrRnlYhKGrn9dV3VMfmudUI6J5NplWDxYRGU3
-# Bob7yc3Su35r28KW1gX/uIZpOOAiQMoM5+yDqzUvmx8D6CucXPfsDElT5jn6xBzn
-# 9LRlx4ejv4LKY87jRO16L9sEWnVrk5e3knX9ZqvOOMPItVjMyp5CAUtngliEsikc
-# db2DCOfGWM18k5GlLuBu/O5rgYNrn83sqgUaiZ6rssY1/KePQaVRk3y41uwVYRUs
-# zIP9UcuaMe6/V6hxfDxxnSOHZsmUuqQnn/w1TCbf46pjrtVeX94waK+xUB3pna4W
-# R+36/4txVL/szypR1Qq3BxnyB8EeulYVb76VF7B4FdHaKQs3BS7r+5TQzR7qXsu4
-# ErmS1aGjBU8e7b+tisB7jfhF5PkmDG2CT9340+Kuafo1CasLO0MXYcUhEgvC/UUC
-# Dbegh40p1/rOGuRvG7rsDQ7mxHmKcr/tbkkOk7yKSSTKzKOYTqGCAyYwggMiBgkq
+# BCDZ1wDXmWgv5VzfvJ/XcpfprPXE/Fy9vQuLoJGqAWkBSDANBgkqhkiG9w0BAQEF
+# AASCAgCPKd7rdavnelLisw+5QUlGFemh7R+21iVYWyQcdjpvQbWoSeuHltX5pLZl
+# QbXuLhxlL3XgaqqRUJ8qCwuLgeaBhG31YFh8RfcBZNmfFZIjU5ESAdPXeeZ2Jywf
+# fFLz26DFZGu2GmvMRqoIGoBtcVTquiT9dyED5gKxRM8MVtbWYc2fTN6+K1l6BnBV
+# sRdvnG4NQIL3FbqAGYaTSE11W1qqCmdHq7l0Fn2eiMiG8WZeFeuMgzOCB5+63QRx
+# UDtTKm9xoTi0dsW338zRaTAQ8JNz+Xuy/ebyAenVxof6GLeFovfudFueIkwwdUdA
+# DU5Ce0xW8JGfQxFNkyWTHQq5L/Y01PmcwO9XpoO/MrHNT58NO6YCpW6DsHoSbwPi
+# nJj5xtoBVG2B9Fg/BGH3Y51Nt10dcRAnhWHYGsPHFFFCqFdbpsnHaxvwDYcGBWyw
+# XPryvGYqdwCEMwNGdablNMFNCsPeDpFzj7sJYqBOnAAAtYxmMH9/mQEg2fGHUGtc
+# CDfS72ClMqeCqrHUNlHfRMYzZ2uLuwgEfWls1tLV7SqIQc3/O8UvLO9kIssoWIe8
+# pI7OqFf/qCEtBR8r9x9QDwHRZgq3kR9ssl+4xj/UDXENfGCx/TveBjDcIROUjT0G
+# ovZHLXvy9K408DM8Wb1K1OBn+iUqajKFGCHGUB61Qu4QrTyNFKGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMjIyMTMyMTFaMC8GCSqGSIb3DQEJBDEiBCBGGV+m
-# 22TM531PNY+g4lY92Rvp1/YEfKYIUwQv/7k4RDANBgkqhkiG9w0BAQEFAASCAgCt
-# LtxLSu1Ol3dIu4jATWffR7BJRxi/n10uVfuKpncFFaooPdFOXVTB9Y85CZABB0Sn
-# HhHTwkx6py2BTbOxDyb9w0LtHaVxxoJ2cmsw3CzOxx/4ZcncPaLzlb2NFUpsqvM3
-# +hUW8OEMiwQfihWGtB2f/a0njr3nLzdC6K8ZrVBGmam7owJw8QdCkA6cw/3ZF/B4
-# zqPtsv+mAhuNWK0QwV3RBDLes4rrs9XyNJVYzhd83yCNYjQ2y+5U2Al8ZzX/lYci
-# hRuNgT8F/15UaNqfoKcTWGv++i5oVGEBycz73rkx/6qVWRGf72CDnCsh1IbCX9K1
-# VOCP8/AK0M8lhNO54guOUJuRrLCCwGnfbgEv9TpaA/8nm2dicooGCzEMa7LV59a5
-# G7maIyvjfWzIbprcGKS04bXF5eE02mfnMz455MI5gAHXTpRMPHb5DR/02DRsNPQi
-# gi6UgC2C5ERddx2BrE6+K4yWLXwIOcYXJeQoPNFCKkionTccw4KG/Sh6N27DT0ie
-# lhvS/BhJCBXS7tSyVzH8BA/SPi+yxgt008LMKI0pXP9htXxVKHPJ6vZ6wB27HTJU
-# LEJyIlIc5t+7hgK2AP+4F0MIB3YwO1XUrLThDI0occLdLEnHLceMw80BntH/qLzm
-# +WxQcKaVONMwuyr/cIpffZ47DG9boCj3Yaew5lkpRg==
+# CSqGSIb3DQEJBTEPFw0yNjEyMjIyMjAyMTBaMC8GCSqGSIb3DQEJBDEiBCCSpMBI
+# 6Cslj1pOYvR+lEl+EPtebLiiAzrUuFaHxGF2uzANBgkqhkiG9w0BAQEFAASCAgA8
+# gPkI7bf238UsCx8R2N4AO60hw9e048wj2nLIVuPUmhGNojHVjmJJKNfnp7mvhaCU
+# rdaCI+zAfI5AL50DW3IsS3GG42DKN2RaBUpFGt9mumeuqcWxQxHx4tthkv8JV4Xo
+# qLV+evZveUGi6xnwgRSOaxpOld5W+pmH85kFNajx0ijdHTLMHcLfEGC5mjA0sn4F
+# Z+upkcHekWdZuAkJv0Ab+XnpcykSV0o5nHTNxL9bRCgsWbhiMsmap+Xn6A9iGtyJ
+# yMOIlOzxcYrP6NF3/e6ghipV3x/jdccMLHSlOWDSsgXw6SDjNgAYa32IE5HBD6uq
+# yKmJV3m8gXJ2uJ66cCmO0SNOGiGpZbefatwbDzBhwhHNyuXqM69VzM58vvW/4bKS
+# 9TVuvKrifM2KL7srGFpH1gAiIYBITqiB5IX+efQyfRC33CsV3NfnlikLnwuGkRiz
+# mEt1H/fpEbNGOpWHbG/h7A3ifC+4+ZzlnwRuyZhJB7uDXXSCuXHDqwAIShDV163D
+# dlz4Rf4UYMh7s93zymS6fYJRKnZ+pWNe4RRZiXUnI8SKlPiPrZyXrYycR2edbP/I
+# xs1nDoAbnaZpswSJohdtgZc7zpYPsRPdSEkKMfYrNXRKsXkx4KpRyUAjzLAn8FaL
+# O4aXE/hf5dgvVDHKk4FvkOszU5VvW4rT9zjVBMSm0g==
 # SIG # End signature block
