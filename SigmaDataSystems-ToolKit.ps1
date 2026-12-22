@@ -22743,7 +22743,7 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
     short "fu" command left on the machine to check on it from N-central's command line.
 
 .DESCRIPTION
-    Prepared by Sigma Data Systems Inc.  Universal - no client or machine specific values.   Version 3 (2026-11-23).
+    Prepared by Sigma Data Systems Inc.  Universal - no client or machine specific values.   Version 3.3 (2026-12-22).
 
     How each starting version is upgraded:
       Windows 11 24H2 / 25H2 (26100 / 26200) -> 26H2 enablement package (KB5121794): ~200 KB, ~5 min, ONE restart.
@@ -22762,7 +22762,10 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
                            -> if none of those works (Windows Update often doesn't offer it when N-central / GPO holds
                               feature updates back) and -MediaPath is given: the full upgrade from the ISO instead.
       Full upgrade       : -MediaPath (file share: the Windows 11 ISO from microsoft.com/software-download/windows11, or
-                           a folder with the ISO's files)  ->  the Windows 11 Installation Assistant from Microsoft.
+                           a folder with the ISO's files, or an https:// link to the ISO - downloaded to the PC first,
+                           resumed if interrupted, deleted after the upgrade is staged)  ->  the Windows 11 Installation
+                           Assistant from Microsoft. The ISO is the safer route: Setup runs with /dynamicupdate disable,
+                           so it can't replace itself half-way (Installation Assistant runs have crashed on that).
       The share must be readable by the computer account ("Domain Computers" Read) - N-central runs as SYSTEM.
       Run Unblock-File on an ISO / .msu downloaded from the internet before putting it on the share.
       -MediaPath / -EkbPath / -ResultShare are remembered on the machine, so later runs and "fu" commands reuse them.
@@ -22792,7 +22795,7 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
 
     Pre-flight checks: Windows Server, already current, pending restart (full upgrade), free space on C: (-MinFreeGB,
     default 25 / 3 GB), laptop on battery under 40%, an upgrade already running, Windows 11 hardware (TPM 2.0, UEFI,
-    64-bit, 4 GB RAM, 64 GB disk, CPU per Windows' appraiser), a TargetReleaseVersion pin, and in Check mode with
+    64-bit, 4 GB RAM, 64 GB disk, CPU per Windows' appraiser - a supported CPU generation overrides stale appraiser data), a TargetReleaseVersion pin, and in Check mode with
     -MediaPath Windows Setup's own compatibility scan (setup.exe /compat scanonly - changes nothing, 5-15 min;
     set the N-central task timeout to 45 min, or -SkipCompatScan).
 
@@ -22822,10 +22825,10 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Check', 'Upgrade', 'Status', 'Watch', 'Log', 'SetupLog', 'Errors', 'History', 'Reboot', 'AbortReboot', 'Cancel', 'Help', 'Background', 'Verify')]
+    [ValidateSet('Check', 'Upgrade', 'Status', 'Watch', 'Log', 'SetupLog', 'Errors', 'History', 'Reboot', 'AbortReboot', 'Cancel', 'Help', 'Background', 'Verify', 'Repair', 'RepairRun', 'RepairStatus')]
     [string]$Mode = 'Check',
     [int]$Count = 0,                            # fu log / setuplog: lines; fu watch / reboot: minutes; fu history: entries
-    [string]$MediaPath,                         # ISO, or folder with setup.exe (UNC or local) - full upgrades
+    [string]$MediaPath,                         # ISO, or folder with setup.exe (UNC or local), or https:// link to the ISO - full upgrades
     [string]$EkbPath,                           # enablement package .msu (UNC or local) - 24H2/25H2 -> 26H2
     [string]$EkbUrl,                            # direct download URL for the .msu (default below)
     [string]$DefaultEkbUrl = 'https://catalog.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/94520a88-858f-4832-a57d-7211f6d84a4e/public/Windows11.0-KB5121794-x64_5e20a3cce48d6611b16bdec42b07167f5456586a.msu',   # Microsoft Update Catalog: KB5121794 x64 - used when no -EkbPath / -EkbUrl is given
@@ -22865,8 +22868,8 @@ $TaskName = 'SDSI-FeatureUpgrade'; $VerifyTask = 'SDSI-FeatureUpgrade-Verify'
 $SetupAct = "$env:SystemDrive\`$WINDOWS.~BT\Sources\Panther\setupact.log"
 $SetupErr = "$env:SystemDrive\`$WINDOWS.~BT\Sources\Panther\setuperr.log"
 $Lines = New-Object System.Collections.Generic.List[string]
-$Tag = if ($Mode -in 'Background', 'Verify') { "[$($Mode.ToLower())] " } else { '' }
-$ReadOnly = $Mode -in 'Status', 'Watch', 'Log', 'SetupLog', 'Errors', 'History', 'Help'
+$Tag = if ($Mode -in 'Background', 'Verify', 'RepairRun') { "[$($Mode.ToLower())] " } else { '' }
+$ReadOnly = $Mode -in 'Status', 'Watch', 'Log', 'SetupLog', 'Errors', 'History', 'Help', 'RepairStatus'
 
 # ================================================================ shared helpers
 # Starts a program WITHOUT the Windows shell. Start-Process uses the shell, and a file marked "downloaded from the
@@ -22949,6 +22952,45 @@ $SetupCodes = @{ '0xC1900210' = 'compatible - no issues found'; '0xC1900208' = '
     '0xC1900107' = 'a cleanup from a previous upgrade is pending - restart and retry'; '0xC1900101' = 'a driver failed - Windows rolled back'
     '0xC1900201' = 'the system reserved partition is too small'; '0xC1800118' = 'WSUS / N-central upgrade metadata problem' }
 function Get-SetupWhy([int64]$rc) { $h = '0x{0:X8}' -f ($rc -band 0xFFFFFFFFL); if ($SetupCodes[$h]) { "$h $($SetupCodes[$h])" } else { "setup exit $h" } }
+# -MediaPath as an https:// link: the ISO is downloaded to the PC (resumes a partial download, checks the size)
+function Test-IsUrl([string]$p) { "$p" -match '^https?://' }
+function Get-UrlFileName([string]$u) { $n = ''; try { $n = [Uri]::UnescapeDataString(([Uri]$u).Segments[-1]) } catch { }; $n = ($n -replace '[\\/:*?"<>|]', '_').Trim(); if ($n -notmatch '(?i)\.iso$') { $n = 'Windows11.iso' }; $n }
+function Get-UrlSize([string]$u) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $rq = [Net.HttpWebRequest]::Create($u); $rq.Method = 'HEAD'; $rq.Timeout = 60000; $rq.AllowAutoRedirect = $true
+    $rs = $rq.GetResponse(); try { [int64]$rs.ContentLength } finally { $rs.Close() }
+}
+function Get-HttpFile([string]$u, [string]$out, [scriptblock]$OnPct) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $len = Get-UrlSize $u
+    for ($try = 1; $try -le 6; $try++) {
+        $have = if (Test-Path -LiteralPath $out) { (Get-Item -LiteralPath $out).Length } else { 0 }
+        if ($len -gt 0 -and $have -eq $len) { return $len }
+        if ($len -gt 0 -and $have -gt $len) { Remove-Item -LiteralPath $out -Force; $have = 0 }
+        try {
+            $rq = [Net.HttpWebRequest]::Create($u); $rq.Timeout = 120000; $rq.ReadWriteTimeout = 300000; $rq.AllowAutoRedirect = $true
+            if ($have -gt 0) { $rq.AddRange([int64]$have) }
+            $rs = $rq.GetResponse()
+            $mode = [IO.FileMode]::Append; if ($have -gt 0 -and [int]$rs.StatusCode -ne 206) { $have = 0; $mode = [IO.FileMode]::Create }   # server ignored the range: start over
+            $in = $rs.GetResponseStream(); $fs = New-Object IO.FileStream($out, $mode, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+            try {
+                $buf = New-Object byte[] 4194304; $done = $have; $lastPct = -10
+                while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $fs.Write($buf, 0, $n); $done += $n
+                    if ($len -gt 0) { $pct = [int](100 * $done / $len); if ($pct -ge $lastPct + 10) { $lastPct = $pct - ($pct % 10); if ($OnPct) { & $OnPct $pct $done $len } } }
+                }
+            } finally { $fs.Close(); $in.Close(); $rs.Close() }
+            if ($len -le 0) { return $done }   # server gave no size: a read that ended without an error is the whole file
+        } catch {
+            $code = 0; try { $code = [int]$_.Exception.InnerException.Response.StatusCode } catch { }; if (-not $code) { try { $code = [int]$_.Exception.Response.StatusCode } catch { } }
+            if ($code -eq 416 -and $have -gt 0) { return $have }   # asked for bytes past the end: the file is already complete
+            Log "download try $try of 6 failed: $($_.Exception.Message)"; Start-Sleep -Seconds (30 * $try)
+        }
+    }
+    $have = if (Test-Path -LiteralPath $out) { (Get-Item -LiteralPath $out).Length } else { 0 }
+    if ($len -gt 0 -and $have -ne $len) { throw "download incomplete ($([math]::Round($have / 1GB, 2)) of $([math]::Round($len / 1GB, 2)) GB)" }
+    $have
+}
 function Start-RebootWarned([int]$min, [string]$what) {
     $msg = "Your computer will restart in $min minutes to finish $what. Please save your work. - Sigma Data Systems"
     try { & msg.exe * /TIME:600 $msg 2>$null } catch { }
@@ -23143,6 +23185,59 @@ if ($Mode -eq 'History') {
 }
 
 # ================================================================ fu: reboot / abortreboot / cancel
+# ================================================================ fu: repair Windows before an upgrade (v3.2)
+# -Mode Repair      starts DISM /RestoreHealth + SFC in the background (one-time SYSTEM task, 15-60 min) and returns at once
+# -Mode RepairStatus prints REPAIR,{...}  (State running / done / failed, DISM + SFC results) - read-only
+# -Mode RepairRun   the background part (run by the task)
+$RepairPath = Join-Path $WorkDir 'repair.json'; $RepairTask = 'SDSI-FeatureUpgrade-Repair'
+function Save-Repair($h) { try { ($h | ConvertTo-Json -Compress) | Set-Content -LiteralPath $RepairPath -Encoding UTF8 } catch { } }
+function Out-Repair { $r = $null; if (Test-Path -LiteralPath $RepairPath) { try { $r = Get-Content -LiteralPath $RepairPath -Raw | ConvertFrom-Json } catch { } }
+    if (-not $r) { Write-Output 'REPAIR,{"V":1,"State":"none"}'; Write-Output 'No repair has run on this machine.'; return }
+    if ("$($r.State)" -eq 'running' -and -not (Get-ScheduledTask -TaskName $RepairTask -ErrorAction SilentlyContinue) -and ((Get-Date) - [datetime]"$($r.Started)").TotalMinutes -gt 5) { $r.State = 'failed'; $r.Why = 'the repair task disappeared before it finished (restart?)' }
+    $j = [ordered]@{ V = 1; State = "$($r.State)"; Started = "$($r.Started)"; Ended = "$($r.Ended)"; Step = "$($r.Step)"; Dism = "$($r.Dism)"; Sfc = "$($r.Sfc)"; Why = "$($r.Why)" }
+    $line = 'REPAIR,' + ($j | ConvertTo-Json -Compress); if ($line.Length -gt 480) { $j.Why = "$($j.Why)".Substring(0, [Math]::Min(60, "$($j.Why)".Length)); $line = 'REPAIR,' + ($j | ConvertTo-Json -Compress) }
+    Write-Output $line; Write-Output ("Repair: {0} - DISM: {1} - SFC: {2}{3}" -f $j.State, $j.Dism, $j.Sfc, $(if ($j.Why) { " - $($j.Why)" })) }
+if ($Mode -eq 'RepairStatus') { Out-Repair; exit 0 }
+if ($Mode -eq 'Repair') {
+    $cur = $null; if (Test-Path -LiteralPath $RepairPath) { try { $cur = Get-Content -LiteralPath $RepairPath -Raw | ConvertFrom-Json } catch { } }
+    if ($cur -and "$($cur.State)" -eq 'running' -and (Get-ScheduledTask -TaskName $RepairTask -ErrorAction SilentlyContinue)) { Write-Output 'A repair is already running.'; Out-Repair; exit 0 }
+    if (@(Get-CimInstance Win32_Process -Filter "Name='SetupHost.exe' OR Name='setupprep.exe' OR Name='Windows11InstallationAssistant.exe'" -ErrorAction SilentlyContinue).Count) { Write-Output 'REPAIR,{"V":1,"State":"failed","Why":"Windows Setup is running - repair after it ends"}'; exit 1 }
+    if (-not $SelfText) { Write-Output 'REPAIR,{"V":1,"State":"failed","Why":"could not read the script text"}'; exit 1 }
+    try { [IO.File]::WriteAllText($SelfCopy, $SelfText, (New-Object Text.UTF8Encoding($true))) } catch { Write-Output "REPAIR,{`"V`":1,`"State`":`"failed`",`"Why`":`"could not save $SelfCopy`"}"; exit 1 }
+    Save-Repair ([ordered]@{ State = 'running'; Started = (Get-Date).ToString('s'); Ended = ''; Step = 'starting'; Dism = ''; Sfc = ''; Why = '' })
+    try {
+        Unregister-ScheduledTask -TaskName $RepairTask -Confirm:$false -ErrorAction SilentlyContinue
+        $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SelfCopy`" -Mode RepairRun -NoHelper"
+        $pr = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        $se = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 3) -StartWhenAvailable
+        Register-ScheduledTask -TaskName $RepairTask -Action $a -Principal $pr -Settings $se -Force -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskName $RepairTask -ErrorAction Stop
+    } catch { Save-Repair ([ordered]@{ State = 'failed'; Started = (Get-Date).ToString('s'); Ended = (Get-Date).ToString('s'); Step = ''; Dism = ''; Sfc = ''; Why = "could not start the repair task: $($_.Exception.Message)" }); Out-Repair; exit 1 }
+    Log 'repair started: DISM /RestoreHealth + SFC (scheduled task SDSI-FeatureUpgrade-Repair)'
+    Write-Output 'REPAIR,{"V":1,"State":"running","Step":"starting"}'; Write-Output 'Repair started in the background: DISM /RestoreHealth, then SFC /scannow (15-60 minutes). Check with -Mode RepairStatus.'
+    exit 0
+}
+if ($Mode -eq 'RepairRun') {
+    $h = [ordered]@{ State = 'running'; Started = (Get-Date).ToString('s'); Ended = ''; Step = 'DISM /RestoreHealth'; Dism = ''; Sfc = ''; Why = '' }
+    try { $old = Get-Content -LiteralPath $RepairPath -Raw | ConvertFrom-Json; if ("$($old.Started)") { $h.Started = "$($old.Started)" } } catch { }
+    Save-Repair $h; Log 'repair: DISM /Online /Cleanup-Image /RestoreHealth'
+    $dOut = Join-Path $WorkDir 'repair-dism.txt'
+    & cmd.exe /c "dism.exe /Online /Cleanup-Image /RestoreHealth /NoRestart > `"$dOut`" 2>&1"; $de = $LASTEXITCODE
+    $dTxt = ''; try { $dTxt = Get-Content -LiteralPath $dOut -Raw } catch { }
+    $h.Dism = if ($de -eq 0) { if ($dTxt -match '(?i)corruption was repaired|restore operation completed successfully') { 'OK - component store repaired / healthy' } else { 'OK' } } elseif ($de -eq 3010) { 'OK - restart needed' } else { ('exit 0x{0:X8}{1}' -f $de, $(if ($dTxt -match '(?i)Error:\s*(\d+)') { " (error $($Matches[1]))" } elseif ($dTxt -match '(?i)source files could not be found') { ' (source files not found - needs an ISO source)' })) }
+    Log "repair: DISM - $($h.Dism)"
+    $h.Step = 'SFC /scannow'; Save-Repair $h
+    $sOut = Join-Path $WorkDir 'repair-sfc.txt'
+    & cmd.exe /c "sfc.exe /scannow > `"$sOut`" 2>&1"; $se2 = $LASTEXITCODE
+    $sTxt = ''; try { $sTxt = [IO.File]::ReadAllText($sOut, [Text.Encoding]::Unicode) -replace "`0", '' } catch { }
+    $h.Sfc = if ($sTxt -match '(?i)did not find any integrity violations') { 'OK - no integrity violations' } elseif ($sTxt -match '(?i)found corrupt files and successfully repaired') { 'REPAIRED corrupt files' } elseif ($sTxt -match '(?i)found corrupt files but was unable to fix') { 'corrupt files it could NOT fix (see CBS.log)' } elseif ($sTxt -match '(?i)could not perform the requested operation') { 'could not run (pending restart?)' } else { "exit $se2" }
+    Log "repair: SFC - $($h.Sfc)"
+    $h.Step = ''; $h.Ended = (Get-Date).ToString('s'); $h.State = if ($h.Dism -like 'OK*' -and $h.Sfc -notlike '*could NOT*' -and $h.Sfc -notlike 'could not*') { 'done' } else { 'failed' }
+    if ((Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or $h.Dism -like '*restart needed*') { $h.Why = 'restart the PC before the next upgrade try' }
+    Save-Repair $h; Log "repair finished: $($h.State)"
+    Unregister-ScheduledTask -TaskName $RepairTask -Confirm:$false -ErrorAction SilentlyContinue
+    exit 0
+}
 if ($Mode -eq 'AbortReboot') { & shutdown.exe /a 2>$null | Out-Null; Log 'scheduled restart cancelled (shutdown /a)'; Write-Output 'Scheduled restart cancelled (if there was one).'; exit 0 }
 if ($Mode -eq 'Reboot') {
     $i = Get-StatusInfo
@@ -23157,7 +23252,7 @@ if ($Mode -eq 'Cancel') {
     foreach ($t in $TaskName, $VerifyTask) { if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue; $did += "task $t" } }
     & shutdown.exe /a 2>$null | Out-Null
     $rc = $null; if (Test-Path -LiteralPath $RunnerCfg) { try { $rc = Get-Content -LiteralPath $RunnerCfg -Raw | ConvertFrom-Json } catch { } }
-    foreach ($img in @("$($rc.MediaPath)", (Join-Path $WorkDir ([IO.Path]::GetFileName("$($rc.MediaPath)"))))) { if ($img -match '\.iso$') { try { if ((Get-DiskImage -ImagePath $img -ErrorAction Stop).Attached) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null; $did += 'unmounted the ISO' } } catch { } } }
+    foreach ($img in @("$($rc.MediaPath)", (Join-Path $WorkDir $(if (Test-IsUrl "$($rc.MediaPath)") { Get-UrlFileName "$($rc.MediaPath)" } else { [IO.Path]::GetFileName("$($rc.MediaPath)") })))) { if ($img -match '\.iso$') { try { if ((Get-DiskImage -ImagePath $img -ErrorAction Stop).Attached) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null; $did += 'unmounted the ISO' } } catch { } } }
     $h = ConvertTo-Ordered $st; if (-not $h.Contains('Started')) { $h.Started = (Get-Date).ToString('s') }
     $h.Res = 'CANCELLED'; $h.Why = "Cancelled by a technician$(if ($did.Count) { ': stopped ' + ($did -join ', ') })"; $h.Ended = (Get-Date).ToString('s'); Save-State $h
     Log $h.Why; Add-History 'CANCELLED' "$($h.Act)" $h.Why
@@ -23197,6 +23292,7 @@ if ($Mode -eq 'Background') {
         if ($res -eq 'DONE') { Register-Verify; if ($c.Reboot) { Start-RebootWarned ([int]$c.RebootDelayMinutes) "the Windows 11 $($c.TargetName) upgrade" } }
         try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue } catch { }
         if ($mounted) { try { Dismount-DiskImage -ImagePath $mounted -ErrorAction SilentlyContinue | Out-Null } catch { } }
+        if ($res -eq 'DONE' -and $script:DownloadedIso) { try { Remove-Item -LiteralPath $script:DownloadedIso -Force -ErrorAction Stop; Log "downloaded ISO deleted ($($script:DownloadedIso))" } catch { Log "couldn't delete the downloaded ISO: $($_.Exception.Message)" } }
         exit 0
     }
     # follow a running Setup: record progress / step every minute, log when the step or 10% mark changes
@@ -23219,6 +23315,19 @@ if ($Mode -eq 'Background') {
     }
     if ($c.MediaPath) {
         $setup = $null; $mp = "$($c.MediaPath)"
+        if (Test-IsUrl $mp) {   # https link to the ISO: download it to the PC first (resumes; deleted after a staged upgrade)
+            $loc = Join-Path $WorkDir (Get-UrlFileName $mp); $h.Source = 'ISO download'; $h.Activity = 'Downloading the Windows 11 ISO'; Save-State $h
+            try {
+                $need = Get-UrlSize $mp; $free = (Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':'))).Free; $have = if (Test-Path -LiteralPath $loc) { (Get-Item -LiteralPath $loc).Length } else { 0 }
+                if ($need -gt 0 -and $free -lt ($need - $have) + 25GB) { Stop-Bg 'FAILED' ("Not enough free space for the ISO download + upgrade: {0:N1} GB free, needs about {1:N1} GB" -f ($free / 1GB), (($need - $have) + 25GB) / 1GB) }
+                Log ("downloading the ISO ({0:N2} GB) from {1} to {2}{3}" -f ($need / 1GB), $mp, $loc, $(if ($have) { " - resuming at {0:N2} GB" -f ($have / 1GB) } else { '' }))
+                $t0 = Get-Date
+                $got = Get-HttpFile $mp $loc { param($pct, $done, $len) $h.Activity = "Downloading the Windows 11 ISO - $pct%"; Save-State $h; Log ("download {0}% ({1:N2} of {2:N2} GB)" -f $pct, ($done / 1GB), ($len / 1GB)) }
+                Log ("ISO downloaded ({0:N2} GB in {1:N0} min)" -f ($got / 1GB), ((Get-Date) - $t0).TotalMinutes)
+                try { Unblock-File -LiteralPath $loc -ErrorAction SilentlyContinue } catch { }
+            } catch { Stop-Bg 'FAILED' "ISO download failed: $($_.Exception.Message) - the next run resumes it" }
+            $script:DownloadedIso = $loc; $mp = $loc
+        }
         if ($mp -match '\.iso$') {
             try { $img = Mount-DiskImage -ImagePath $mp -PassThru -ErrorAction Stop; $mounted = $mp } catch {
                 Log "can't mount the ISO from the share ($($_.Exception.Message)) - copying it locally first"
@@ -23304,6 +23413,14 @@ if ($wuPol -and [int]"$($wuPol.TargetReleaseVersion)" -eq 1 -and "$($wuPol.Targe
     }
 }
 
+function Test-Win11Cpu([string]$name) {   # $true = a CPU generation on Microsoft's Windows 11 list, $false = clearly older, $null = can't tell (the appraiser decides)
+    $n = "$name" -replace '\(R\)|\(TM\)|\s+', ' '
+    if ($n -match '(?i)Core\s+Ultra|Snapdragon|Ryzen\s+AI|Core\s+[3579]\s+\d{3}[A-Z]*\b') { return $true }        # Core Ultra (Series 1/2), Intel Core 3/5/7 Series 1/2, Snapdragon, Ryzen AI
+    if ($n -match '(?i)\bi[3579]-(\d{4,5})') { $m = $Matches[1]; if ($m.Length -eq 5 -or "$($m[0])" -eq '1') { return $true }; if ([int]"$($m[0])" -ge 8) { return $true }; return $false }   # i5-8xxx, i7-10xxx..14xxx, laptop i7-1065G7..i5-1345U yes; i7-7700 no
+    if ($n -match '(?i)Ryzen\s+(?:Threadripper\s+)?[3579]\s+(?:PRO\s+)?(\d)\d{3}') { $g = [int]$Matches[1]; if ($g -ge 3) { return $true }; if ($g -le 1) { return $false }; return $null }   # Ryzen 3000+ yes, 1000 no, 2000 mixed
+    $null
+}
+
 # Windows 11 hardware requirements (only matter for a full upgrade)
 # Hard blocks (stop with exit 10): no TPM / TPM 1.2, legacy BIOS, 32-bit Windows, under 4 GB RAM, system disk under
 # 64 GB, or a CPU that Windows' own compatibility appraiser flags. Warnings only: Secure Boot capable but off, other
@@ -23322,7 +23439,13 @@ if ($Act -eq 'Full') {
     $cpu = (Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1).Name
     $ind = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\TargetVersionUpgradeExperienceIndicators'
     $red = @(Get-ChildItem $ind -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^(NI|GE|CU|ZN|BR)' } | ForEach-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).RedReason } | Where-Object { $_ -and $_ -ne 'None' } | ForEach-Object { "$_" -split '[ ,]+' } | Where-Object { $_ } | Select-Object -Unique)
-    if (@($red | Where-Object { $_ -match '(?i)^cpu|processor' }).Count) { $hard += "processor not supported for Windows 11 ($cpu)" }
+    $cpuOk = Test-Win11Cpu "$cpu"
+    if (@($red | Where-Object { $_ -match '(?i)^cpu|processor' }).Count) {
+        # 2026-12-17: the appraiser data on a Windows 10 PC can be older than the CPU (e.g. Core Ultra 200 / Arrow Lake flagged as unsupported) -
+        # a CPU generation that is on Microsoft's supported list overrides it (warning only, Windows Setup has the final say)
+        if ($cpuOk -eq $true) { $hw += "Windows' appraiser data flags the CPU, but $cpu is a Windows 11 supported generation (appraiser data out of date) - Setup decides" }
+        else { $hard += "processor not supported for Windows 11 ($cpu)" }
+    } elseif ($cpuOk -eq $false) { $hard += "processor not supported for Windows 11 ($cpu - older than Intel 8th gen / AMD Ryzen 2000)" }
     $other = @($red | Where-Object { $_ -notmatch '(?i)^cpu|processor' })
     if ($other.Count) { $hw += ('appraiser: ' + ($other -join ', ')) }
     if (-not $red.Count) { Log "appraiser: no Windows 11 verdict recorded on this PC yet - CPU $cpu not checked by Windows$(if ($MediaPath) { ' (the setup compatibility scan covers it)' })" }
@@ -23339,21 +23462,26 @@ if ($Act -eq 'Full') {
 # The 26H2 package straight from Microsoft's Update Catalog unless told otherwise (x64 only - the link is the x64 .msu)
 $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 if ($Act -eq 'eKB' -and -not $EkbUrl -and -not $EkbPath -and -not $NoDefaultEkbUrl -and $DefaultEkbUrl -and $EkbKB -eq 'KB5121794' -and $arch -eq 'AMD64') { $EkbUrl = $DefaultEkbUrl }
-function Test-Src([string]$p) { if (-not $p) { return $false }; try { return (Test-Path -LiteralPath $p) } catch { return $false } }
+function Test-Src([string]$p) { if (-not $p) { return $false }; if (Test-IsUrl $p) { try { return ((Get-UrlSize $p) -gt 0) } catch { Log "MediaPath link not reachable: $($_.Exception.Message)"; return $false } }; try { return (Test-Path -LiteralPath $p) } catch { return $false } }
 if ($Act -eq 'eKB') {
     $src = if (Test-Src $EkbPath) { "file $EkbPath" } elseif ($EkbPath) { $why += "EkbPath not reachable as SYSTEM: $EkbPath"; $null } else { $null }
     if (-not $src -and $EkbUrl) { $src = "download $EkbUrl" }
     if (-not $src) { $src = 'Windows Update' }
 } else {
-    $src = if (Test-Src $MediaPath) { "media $MediaPath" } elseif ($MediaPath) { $why += "MediaPath not reachable as SYSTEM: $MediaPath (grant Domain Computers read)"; $null } else { $null }
+    $src = if (Test-Src $MediaPath) { "media $MediaPath" } elseif ($MediaPath) { $why += $(if (Test-IsUrl $MediaPath) { "MediaPath link not reachable from this PC: $MediaPath" } else { "MediaPath not reachable as SYSTEM: $MediaPath (grant Domain Computers read)" }); $null } else { $null }
     if (-not $src) { $src = 'Installation Assistant download' }
 }
 Log "plan: $Act from $($script:FromName) to $TargetName using $src"
 
 # Windows Setup's own compatibility test (Check mode, full upgrades, when the ISO / setup folder is reachable):
 # setup.exe /compat scanonly changes nothing and checks CPU, RAM, drivers and apps exactly like the real upgrade.
-if ($Mode -eq 'Check' -and $Act -eq 'Full' -and $src -like 'media *' -and -not $SkipCompatScan) {
-    $setup = $null; $isoMounted = $null
+$scanMedia = $MediaPath
+if ($Mode -eq 'Check' -and $Act -eq 'Full' -and $src -like 'media *' -and -not $SkipCompatScan -and (Test-IsUrl $MediaPath)) {
+    $loc = Join-Path $WorkDir (Get-UrlFileName $MediaPath)
+    if (Test-Path -LiteralPath $loc) { $scanMedia = $loc } else { $scanMedia = $null; Log 'compatibility scan skipped: the ISO is a download link and is not on this PC yet (the upgrade downloads it first)' }
+}
+if ($Mode -eq 'Check' -and $Act -eq 'Full' -and $src -like 'media *' -and -not $SkipCompatScan -and $scanMedia) {
+    $setup = $null; $isoMounted = $null; $MediaPathCheck = $MediaPath; $MediaPath = $scanMedia
     if ($MediaPath -match '\.iso$') {
         try { $img = Mount-DiskImage -ImagePath $MediaPath -PassThru -ErrorAction Stop; $isoMounted = $MediaPath; Start-Sleep -Seconds 3
               $dl = ($img | Get-Volume -ErrorAction SilentlyContinue).DriveLetter; if (-not $dl) { $dl = (Get-DiskImage -ImagePath $MediaPath | Get-Volume).DriveLetter }
@@ -23375,6 +23503,7 @@ if ($Mode -eq 'Check' -and $Act -eq 'Full' -and $src -like 'media *' -and -not $
         if ($scan -match '0xC1900208|0xC1900209|0xC1900204|0xC190020E|0x80070070|0xC1900201|0xC1900107') { Finish 'BLOCKED' 'Full' "Windows Setup: $scan (logs: $clog)" 15 }
         if ($scan -notmatch '0xC1900210') { $why += "compatibility scan: $scan" } else { $why += 'Windows Setup compatibility scan passed' }
     } elseif ($isoMounted) { try { Dismount-DiskImage -ImagePath $isoMounted -ErrorAction SilentlyContinue | Out-Null } catch { } }
+    if ($MediaPathCheck) { $MediaPath = $MediaPathCheck }
 }
 
 if ($Mode -eq 'Check' -and $Act -eq 'eKB' -and $src -eq 'Windows Update') { $why += $(if (Test-Src $MediaPath) { 'if Windows Update does not offer the enablement package, falls back to a full upgrade from the ISO' } else { 'Windows Update must offer the enablement package (policy can hold it back) - add -MediaPath (ISO) as a fallback' }) }
@@ -28995,8 +29124,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDiqZBaRQqq/smS
-# JvtSh/KGPxQxP6egM1Kksh8p0ADQJaCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAC0zYS3E9cbFwx
+# 0zlWHsyXRSZygP/No3iqie1YuvT/a6CCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -29133,33 +29262,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCCblixgxz5W+Y0mYJjw0OoMwyCYSlCN/NUPn1DYinYQtDANBgkqhkiG9w0BAQEF
-# AASCAgCDGVFtpW5NPIrdKP4Q/wxPjMp8/fBbjBym/WEmvw8X29UTEc8FiN8/dslM
-# TzalB/SqW6QqEd/nL+AxEjD7v9TR7uS7cjDmn0dSaKJ3ZbL8VvaTFcnRdZDZ4zes
-# u0fZOYLucAQXL5g9dCqsqM2F3FH3lRLUgPzufx754uzEVt5i/kQPFoDmKtlSLthd
-# 61dkGxRaLgAlrBgQSedUKbK8f89PHmZM5pl54ZiqYqnugFoDnBdIsibgbgrMawvl
-# 6xYEZEDU0NAWWoII448c1T5itJ0FvXqVLN+10WgrqK/Rhvy5iDv8wYmcxy47vYbi
-# J5d8/Abkyq2rKqtqPOTOrelN9dWac0uSruzMuz3KyaWspd5pwAfz2ToivyhtvLDf
-# FUGmOzAEKESAJAbhTbfMe6k8U5mgrFBKMS+nFhw5srDJqh1xedHGW9Dz6to9jwlr
-# 9dgSmk5KyL1n/AuVoFZYUgR+Gg27GtK5a+J5phlGmCIqhBrz8E3A4SLd8583IHHc
-# n9ldjhJXmRwBZnpqR0JHCo8Vy67xrXPaE4RHkJtssAhYzlyaNSHHVlTliSfCJuS5
-# wV6AjoAppdGQ0q5RI9BbYIclSy1VlMR+vWYqI7R6Rrsn4GXY+D2iCmT/sJ4p24pm
-# QSEGVBb+NLcdjzzQTWmTdGiCqjIhg5mGwnfR/wlA0z7O+CU/FaGCAyYwggMiBgkq
+# BCCRIom4kprYrq3H7ZVRnlGlN8ZgnjDbi7nxeWPq8/64iDANBgkqhkiG9w0BAQEF
+# AASCAgBmZg39evvIk7Vi980dAzXOMTDwblbvLYSN/FH2FY0Ll8bNqgK5VF+L15h1
+# 2j9hFhdwWrwj5+DuD7X2Ew4jXdSFpb4UL7m5qjaj4X4XMUvTY51x49wKrMMqDqXM
+# xdZb6LxF7PZQZ2grWa+2dKakcdHpmyYr+PBumQGlCKrhgvSg1D65PxUB4y8HtbNg
+# VzlluuK1oKlyp+zHow1JwesgZbvRtsaCNrorf1ryv2F36D5J3ahXZS+gsWJtQVSw
+# BYuvBLu+tfqIxBNmrKlzwmA6r8UlupQeerfbhg8TzNCK9+Vs2UzjIIt8XR47bJPG
+# IQtYfyHjhCsEjlmBnoKNhxNqT/9JFTfboxSllnq7f/AyN0ARRlJ35EssbQ7YJZS1
+# zEnSFnDnGGUBKtKiXHkwnBMRWUe1ThW0ynAbh6smD3vKAtvhilp3Vam9Rh0/WFh5
+# wOpbePk5mYbpJhBUIYdnk0eT3Y+Z/QgcuixBIz/ZcFna5CKZWWKnq9l+ddq3kdX+
+# mycS4AYLI+YuABC5Sea05r3I1cGuBeXSazsMyRroF2qzxsEWt9ODoTSikpwQ5/Gl
+# FRmOMgsOnf8MtpamqDIkUox8klsvUxC9No9uWpRdCLzQMxhHzJltDnkCcPG8hrR4
+# mC1K/ahpRkdrdGokUIxt2I2AvmT/Qkxv/qbZd7Ydivv2XSeT2KGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMjEyMjAyMDlaMC8GCSqGSIb3DQEJBDEiBCBjoRKl
-# QmksBVzzZJOSi9zJEgaFhWdEivGk26eVYMC39DANBgkqhkiG9w0BAQEFAASCAgCY
-# dTbRuoUQkdttNzVxzyoPZr//sIXttKKb9DXcm3L13NxiUgrrxzA9XQwbXR8UM2iD
-# VUc1AJcYqG/PDLzXqkR50H8QAw0ick1JgxCcgcYO8RvIw1YsuAE+ePXzU/qVmPgl
-# go1rYU/uFfLnZGwZvZWShkHH9/IBKvjLVOGo79w3QRHwONhdQEgDSwwVwhxB6bvk
-# 8Dhqy+RLRPip1iCMrwIYo4rlqx6reWPNqSO4R/N45VGl5WXzxTXkV2vr15q4/Ru8
-# IaVWf8qWtL8+uKyr+N3G1HQocH7mSe8P2YYgz+tw2xRpQ87U35n5zO2+HfopEABU
-# 1risjpswjw2m+xqSTihhhEUDyQsavxcqtJiYUTQhtQZ0Tv6598dubIwFbpHemQm7
-# FyNzyMoGrZ5LJndTG1Y8ddZUCONFRqh9IpEN0zPxHc+/HAURpXqScjfD8jthwmAa
-# PCkwee4Denn+n+4+fbo0CF4KE6P0kcrlKT5sEP/42XdPR1FP4bFZGtoV6hWtlFOT
-# ja8rj/Q+YAzwDHgQ+IfDbnNoS3x0nOx1J1iNZUeZCE0RQQO/hs2Y6GbrSYziHb8o
-# 66whdyCp/px8WHOEXoI6xFtLBWbcKiTtnAJN/lDX8tSBHHWr5flaDI9OzEfWcOuf
-# TzzFfeUr7j7luoGBEgxGEAcxVJFDtTlYmoLt8pqVjw==
+# CSqGSIb3DQEJBTEPFw0yNjEyMjIxNDAyMTZaMC8GCSqGSIb3DQEJBDEiBCBorQfD
+# iSjRb7e2W1Mmde+XedxVH4cZgKgImCwU1YP+VjANBgkqhkiG9w0BAQEFAASCAgAR
+# 8AnhovTyfGUwxrwtH4hBrfZWvWnIp1tGx42me56iKbNdT1ebBjDFXNwLTBAfToJm
+# NHapAgQHd5q7rlLxO7Mo8oXGkjb5a7xtwqFmGqs2Hz4XHWAuOiWw6hmda3cTT8ZR
+# U3QoPuShIei5ZwrbP1mm2NmI6qUAcUfqxc4RdmIPq2tQkWsBB4RsaQMQqMJ9Hf65
+# H4s74jDTgMG+L//Y2N5Oz75/mMHuYnFGbYVD/HCahwqB6X+A+B365AYM4XNxSiaz
+# nodxPTKPBtdDltTTtGiZJKE09CmKTjTUIntPoOcipfTHran9kgHEIC16tB9OJJTo
+# rkF2Lx7Q0MKKF/HRDj9uwiHPxWnrSh4QJncY2Lj1aCN8LB1Q+1sa7CLEgaHSzBqP
+# PbcH1GWGu12Qdf9GHFybCHieOSEQHeXQIMAWaUqnDJYRWm6CiWXAroufSoG2lysE
+# zr1beLTeEn+pBhqYeeWNTGB3VFK52QgS0JQDS+dyOLw+VeFxjw82M6y4H/35AyAq
+# ra8bQXAAQvH8tzG/TXe03bKbRhiKvUjmpluRtzSIfalwEd8m9ZHUQJBn7rD22Ef9
+# OfG4HA/nDjMIwwQAqjctEQwYjMHsK/FxOYW8jnPyQDTzzqc6VcTuxBVB+G2zcNKd
+# fw88ymqgaFcDsHm6L2iu6sBhs51a961qSO6tFr1UOw==
 # SIG # End signature block
