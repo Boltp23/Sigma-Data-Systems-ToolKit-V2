@@ -23402,6 +23402,10 @@ $why = @()
 $busy = Get-SetupProcs
 if ($busy.Count) { Finish 'RUNNING' $Act ("An upgrade is already running: " + (($busy | Select-Object -ExpandProperty Name -Unique) -join ', ') + ' - fu watch') 14 }
 $prevSt = Read-State
+if ($prevSt -and "$($prevSt.Res)" -in 'RUNNING', 'STARTED') {   # background upgrade still working without Setup yet (e.g. downloading the ISO) - don't report READY
+    $bgTask = $null; try { $bgTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch { }
+    if ($bgTask -and "$($bgTask.State)" -eq 'Running') { $script:Pct = $prevSt.Pct; Finish 'RUNNING' "$($prevSt.Act)" ("The upgrade is running in the background" + $(if ("$($prevSt.Activity)") { ": $($prevSt.Activity)" } else { '' }) + ' - fu watch') 14 }
+}
 if ($Mode -eq 'Upgrade' -and $prevSt -and "$($prevSt.Res)" -eq 'DONE' -and -not $Force) { Finish 'DONE' "$($prevSt.Act)" "An upgrade is already staged and waiting for a restart ($($prevSt.Ended)) - fu reboot" 0 }
 
 $need = if ($MinFreeGB -gt 0) { $MinFreeGB } elseif ($Act -eq 'Full') { 25 } else { 3 }
@@ -29158,8 +29162,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDDAVd0BJgm3Gp4
-# GVQcAwF+J4UeGWhBfZ7vOo1m7CgoCaCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDAc0mwDJoCJtyT
+# eYzpRR4GeQhM6SgoMWhR9QyWy0lTY6CCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -29296,33 +29300,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCAdh2QsOEyvyHcP29AeVwLvNSOrA0zu4ztLOz3ItCUC2zANBgkqhkiG9w0BAQEF
-# AASCAgA7IrogVnk0ubEm+nePLYpd0qE5qELbpv3ZLDz3BtnOkEObGkiY5nxWKwfL
-# 6/YzyE9BYPk9PHwmwKB2GcCV+9vAeGykD65oRxgqu9rnFPZNP8KIfWgS4kgZHo/o
-# 07uwReRgQxC12aqYud6IR5+dK6PneF5HOXua3Tg98+SnyNAnMNoIvqkzElEbVY2t
-# K1L3zalrMH0Igcz24E2MlOxq3ysWlmcuO8Iz3mYteXym5nVOezqMjSSfV0iQ/SoY
-# S6bzi288JWFk7An2AkJwcQ6lFa/tsVBV/kYMniCuvLPFvfGMhs7rlADmB7gSMg1I
-# LxjtPBHxAqAzfl7/l1+fRwPreTESP7EVA1AbLIrP5D3lDotsLwKDzH20dswGNRzq
-# Lmt1h1Cq0fFZwaZSIz482NczahwPUoJoKWyCiq1yDn7q0ahoNMx9udGKEA4Wf7KW
-# EAJUjELHgQo6muGmrcdLy/MReARdVB4adyp0DLZiv88bSCErKo3BWbpAoYgBqU8G
-# emIWvmNgCf5fJR7L3WuzhLTuuTgaiss8T8cSgjsCPfuEcIDXp5qULQhhuAd8EGDU
-# 9IIotAG6qdnc9QLkBTcg8comormpyL2hkGYgJuIoTgYjHH5R+9I2h3+SCoWvb76I
-# H22kZpSRTWFq9JMenOelp6znGge3bi8kjjARvAfDsmhUDoxaEaGCAyYwggMiBgkq
+# BCB9qbaN7UeGH8ODR3NzssFfaGlzDt97tgMY3roFUBnMtTANBgkqhkiG9w0BAQEF
+# AASCAgBpmNGyUfdO0fTkqQwo4Rr0osVOE2LvAO31+3KiWiqDmq2KiuFzEFf6YriW
+# mnJuKXCzxOHfkMHnF/ZKkRdozSBsElfNsVya1wgaW3MkLapkygHnUkBN/0iP84ee
+# kIvjwG2qNdadYmoxWass506dSnHi4ZvHbC+Vyi1E29d13F/FvqctevrwKR2FImkv
+# sr+2crNn4d1wKCJQCfQOdIPwKfnP8spf/Klt4H4cJGb8K0WFBeDjGmhZO92LRx+t
+# zAfDxN1Y6z5g48SnA1j3YQRN9dYIBwtZnTuTFytwP+HFWG32+oA2QPdcpQ8z32g6
+# XjfQ1/qPvphS66eICbG8BHps2y7VXKFjfltuMHc2ZZHT1C8CbgCjEMBgrRbCpVWx
+# h5RJpgpBpMUKKOrhl1CrAjkVPvRc+R0K5cT3SsQqUyqsEvt6YdTBE9nOVwtZL24r
+# qb+d22/1dHFmOP3iMVko9ra3g53wURhE62VRbKa9vU/Ov5+HUCCU4NP7MlxiAMrm
+# Msm3eYQbreTvvnNUow50/W2rBFXYvikddZ3BZUYhD1LrrSzo3e1kB554NcmmwXaS
+# m7VSUC/fDmrIAW1WD4q/aLIRX6fWpWNKbAF0J3pOtevhIK+HR3PjePu5plOtXNP7
+# 7DUbkc4NKmOEOC3RNi1+vTxL/6DMxJfFv9Rel/I9KhyntZhFsqGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMjIxNTMyMTJaMC8GCSqGSIb3DQEJBDEiBCCdBiQS
-# sKfgC0RO5u0IGVnIWqF9KsgC/hiRCPJENvQDwjANBgkqhkiG9w0BAQEFAASCAgBB
-# xUWGt345TnLB7uzlFRP3ABHmaLoSRCCmiOPeBFMUmzwtBRxMKxf06tQxtJ0JzrC/
-# yse7TQR4RHjrjFG1kGdgaExbWwXZxTFHFp8CfsYpicUPNqcfReq/NRwknJuiLal3
-# m9/7TSJkeLSwX1+hNekO8StiXRVx/d5tmvK9V07XWM80A/HAFcxSHbo8yr7y3W0a
-# h3yIgDyBMM98Mj2vaofhObQw6UkH/lYITcAw/gzCTsT0b3iDB2EX6rZPW5eA6g4u
-# 9FnYf+vKTXAJmmKkRmm8RPKxtonwgSW5z68lg/DS1U96/JZbcxjyVOl1K30EW/iE
-# CTBXz0tx9FlWbXO2nD9WC1gc0HRdU6lfrbVdh6n5Cce7OyYnKmg096YLVT7HkQoN
-# R6ie4Y3u/W4eEiZuvi4I8+ujsibwaNIhm9fgPeHamxUc7H1nUcuNR5ag35xcJZre
-# BgIXXozTNQ099j7RNIEiQeQLMFIVh0jeUKpG0wPrwM9DxO5k517+yC+k79S2JrWY
-# OMeSKLKnE9KVOD/qPFfEeYHTlarN3nkrPk1nFfjyRAWsr/HFdAwtzeafz9V1aRIF
-# C9fhdezwMdwDFMOADt3/dzTTrmGn1SUobMQduErHJudzoVWv/f2fI23vpSX6wTUY
-# OwcUOeGTKv9m2u3vkd0Tn/i5dQfGmKTcIrMA0S08bA==
+# CSqGSIb3DQEJBTEPFw0yNjEyMjIxNjMyMTFaMC8GCSqGSIb3DQEJBDEiBCBf0lNj
+# 9i5o3gAwGoAKF3HdkDRzhIn/PtiL10xVuAnQATANBgkqhkiG9w0BAQEFAASCAgBM
+# 0U+T8xo6B/zpVpw3IKTjA/OL5c9sqCmbqJasiNdR31uIHb+F4/ayuU/FubDocuyW
+# RQZVOm4yJee99UCBAQWQL2qRoWDJ9Tr1eDqGTBHUNBN7pXCy2HUAVhwBFc9/gd0I
+# AzY6i14MtffkJCiBXi7tf1gGi09SEibjvGjYy5q1ijFc4G0+ZUPIIDMEjjp58opT
+# OqoOZSeiysl+PV8ENRCV04huuK091h3U9vJJM2dE4snPo4+KImp5WUcR8Cb7ahAd
+# jYWz2f0bTLx9sRQ69ELg2Wc+irxv5riBPvViQloqOb1qhJhWHt/hLnwDmF5S1ppk
+# VkIGqsEpTT/ebl09O0X8S2Ox16N+Y3JVgnoMArT5azLHNXxqkUcpMZM3gqaO6DaK
+# 9tTQ+CR45pLeyisrPA6YrL8V2J1WvTkx+UWLh24Fx6NHPrJSYbANJRKgAfkLu83G
+# rLLgn+WmQnuBpvg1KIadtomRi/frhCvudkUh7My+5FzxaRWxqErU6Xz89peT6/uj
+# 3lUfclybeNOfnFiI/Bw2E/vG1WsxZcBNiGQ6GWuGPfDfPSLbo+a2UctoxcREOQs6
+# 8O/gISyan+u3gGvILtEB6umqYeG2qQZnuhgUvY5NtYNKDSi9g9F3lF2X5aQnOL40
+# q5v9yEltDmSiCTZsrf7+/B+E+6UA9CoVgX8O1MSPTw==
 # SIG # End signature block
