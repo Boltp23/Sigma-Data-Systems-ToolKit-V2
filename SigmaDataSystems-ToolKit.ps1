@@ -22743,7 +22743,7 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
     short "fu" command left on the machine to check on it from N-central's command line.
 
 .DESCRIPTION
-    Prepared by Sigma Data Systems Inc.  Universal - no client or machine specific values.   Version 3.4 (2026-12-22).
+    Prepared by Sigma Data Systems Inc.  Universal - no client or machine specific values.   Version 3.5 (2026-12-22).
 
     How each starting version is upgraded:
       Windows 11 24H2 / 25H2 (26100 / 26200) -> 26H2 enablement package (KB5121794): ~200 KB, ~5 min, ONE restart.
@@ -22906,7 +22906,7 @@ function Publish-Result($h) {
     } catch { if (-not $script:ShareWarned) { $script:ShareWarned = $true; Log "couldn't write to ResultShare $($script:Share): $($_.Exception.Message) (the computer account needs Modify)" } }
 }
 function Finish([string]$fRes, [string]$fAct, [string]$fWhy, [int]$code) {
-    $j = [ordered]@{ V = 2; From = $script:FromName; B = $script:BuildStr; To = $TargetName; Act = $fAct; Res = $fRes }
+    $j = [ordered]@{ V = 3; From = $script:FromName; B = $script:BuildStr; To = $TargetName; Act = $fAct; Res = $fRes }
     if ($null -ne $script:Pct) { $j.Pct = $script:Pct }
     try { $ts = Read-State; if ($ts -and "$($ts.Started)") { $j.Tried = "$($ts.Started)"; $j.TriedRes = "$($ts.Res)" } } catch { }   # lets the NOC tell 'Setup failed' from 'the upgrade never ran here'
     if ($fWhy) { $j.Why = $(if ($fWhy.Length -gt 200) { $fWhy.Substring(0, 197) + '...' } else { $fWhy }) }
@@ -23406,6 +23406,7 @@ if ($prevSt -and "$($prevSt.Res)" -in 'RUNNING', 'STARTED') {   # background upg
     $bgTask = $null; try { $bgTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch { }
     if ($bgTask -and "$($bgTask.State)" -eq 'Running') { $script:Pct = $prevSt.Pct; Finish 'RUNNING' "$($prevSt.Act)" ("The upgrade is running in the background" + $(if ("$($prevSt.Activity)") { ": $($prevSt.Activity)" } else { '' }) + ' - fu watch') 14 }
 }
+if ($Mode -eq 'Check' -and $prevSt -and "$($prevSt.Res)" -eq 'DONE' -and "$($prevSt.Build)" -eq "$script:BuildStr") { Finish 'DONE' "$($prevSt.Act)" "Installed - waiting for a restart ($($prevSt.Ended)) - becomes $TargetName after one restart" 0 }   # 3.5: the build changes only after the restart
 if ($Mode -eq 'Upgrade' -and $prevSt -and "$($prevSt.Res)" -eq 'DONE' -and -not $Force) { Finish 'DONE' "$($prevSt.Act)" "An upgrade is already staged and waiting for a restart ($($prevSt.Ended)) - fu reboot" 0 }
 
 $need = if ($MinFreeGB -gt 0) { $MinFreeGB } elseif ($Act -eq 'Full') { 25 } else { 3 }
@@ -29162,8 +29163,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDAc0mwDJoCJtyT
-# eYzpRR4GeQhM6SgoMWhR9QyWy0lTY6CCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBoQFr4pBqLpATT
+# JsVPetgEjYorVlPUAZwjoqp+Krmk/qCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -29300,33 +29301,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCB9qbaN7UeGH8ODR3NzssFfaGlzDt97tgMY3roFUBnMtTANBgkqhkiG9w0BAQEF
-# AASCAgBpmNGyUfdO0fTkqQwo4Rr0osVOE2LvAO31+3KiWiqDmq2KiuFzEFf6YriW
-# mnJuKXCzxOHfkMHnF/ZKkRdozSBsElfNsVya1wgaW3MkLapkygHnUkBN/0iP84ee
-# kIvjwG2qNdadYmoxWass506dSnHi4ZvHbC+Vyi1E29d13F/FvqctevrwKR2FImkv
-# sr+2crNn4d1wKCJQCfQOdIPwKfnP8spf/Klt4H4cJGb8K0WFBeDjGmhZO92LRx+t
-# zAfDxN1Y6z5g48SnA1j3YQRN9dYIBwtZnTuTFytwP+HFWG32+oA2QPdcpQ8z32g6
-# XjfQ1/qPvphS66eICbG8BHps2y7VXKFjfltuMHc2ZZHT1C8CbgCjEMBgrRbCpVWx
-# h5RJpgpBpMUKKOrhl1CrAjkVPvRc+R0K5cT3SsQqUyqsEvt6YdTBE9nOVwtZL24r
-# qb+d22/1dHFmOP3iMVko9ra3g53wURhE62VRbKa9vU/Ov5+HUCCU4NP7MlxiAMrm
-# Msm3eYQbreTvvnNUow50/W2rBFXYvikddZ3BZUYhD1LrrSzo3e1kB554NcmmwXaS
-# m7VSUC/fDmrIAW1WD4q/aLIRX6fWpWNKbAF0J3pOtevhIK+HR3PjePu5plOtXNP7
-# 7DUbkc4NKmOEOC3RNi1+vTxL/6DMxJfFv9Rel/I9KhyntZhFsqGCAyYwggMiBgkq
+# BCDSX/4/otIImmD+207BvS3D9KCGN1uqkVlHxz7lLE6YTzANBgkqhkiG9w0BAQEF
+# AASCAgBEBW9EngFz/RImlejpU/xSqn83f4Q1AtfOfuA9UOJFba3mfLD68NA/xPXu
+# lsWgX6BV7pv5R4KOgG4yccS7ZVrU6o3Wc4p7GpHIdfLXsidhsObcdFU8wGmq1LLO
+# Mh1NdzcWvVN24WI0jfUF/Rd0fqM7KMsQ5oT5NYoe4tjS7CEuV1MPyCNl9gAz11t9
+# nnkDbXESAj4tkoW8P50dQkDtz6PP4OdBcf1abDqdtYXpnD6OZgdHdIyF50FqB2Fr
+# ZEhC0yDA0bVUrOeDR39RrTfCvlWq0Ikkg4oNyNUI8p48/8MXrkf6bthasseplhtb
+# 2bkWBUBnWMWUtumxuS11BdJnKc0ZN3v8cs6IOTLbyXKY09V3iaTirzmISd1ddZII
+# 6eJqr1q/zLHkWA0Mk5Z6MwyyOWjUe5fX4kGdwkGOjZejOx2TkWihnu33IrBF6SI+
+# Vp4dRtESO2vPXASkI/8UXHl96KPvbAuf3mVJ/W1VDyHfSkDyep7+zqX8Dgsaqy3W
+# qrJNKeXy3wbB3FTLV6Fgmp06jUXtBRNri0MV9z+LJx0wgccalW5MTez8yO6xbKfs
+# X5TLRf5Sh+wIoA8x3t7nt46qEeuUsziS9nu4YokvR7D0SRlIC8Mpw96TVqEmTCaU
+# Z5m4NuML1BlfadoTqXyow2VXNL0JcNfXv560S3XnvK/piU6If6GCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMjIxNjMyMTFaMC8GCSqGSIb3DQEJBDEiBCBf0lNj
-# 9i5o3gAwGoAKF3HdkDRzhIn/PtiL10xVuAnQATANBgkqhkiG9w0BAQEFAASCAgBM
-# 0U+T8xo6B/zpVpw3IKTjA/OL5c9sqCmbqJasiNdR31uIHb+F4/ayuU/FubDocuyW
-# RQZVOm4yJee99UCBAQWQL2qRoWDJ9Tr1eDqGTBHUNBN7pXCy2HUAVhwBFc9/gd0I
-# AzY6i14MtffkJCiBXi7tf1gGi09SEibjvGjYy5q1ijFc4G0+ZUPIIDMEjjp58opT
-# OqoOZSeiysl+PV8ENRCV04huuK091h3U9vJJM2dE4snPo4+KImp5WUcR8Cb7ahAd
-# jYWz2f0bTLx9sRQ69ELg2Wc+irxv5riBPvViQloqOb1qhJhWHt/hLnwDmF5S1ppk
-# VkIGqsEpTT/ebl09O0X8S2Ox16N+Y3JVgnoMArT5azLHNXxqkUcpMZM3gqaO6DaK
-# 9tTQ+CR45pLeyisrPA6YrL8V2J1WvTkx+UWLh24Fx6NHPrJSYbANJRKgAfkLu83G
-# rLLgn+WmQnuBpvg1KIadtomRi/frhCvudkUh7My+5FzxaRWxqErU6Xz89peT6/uj
-# 3lUfclybeNOfnFiI/Bw2E/vG1WsxZcBNiGQ6GWuGPfDfPSLbo+a2UctoxcREOQs6
-# 8O/gISyan+u3gGvILtEB6umqYeG2qQZnuhgUvY5NtYNKDSi9g9F3lF2X5aQnOL40
-# q5v9yEltDmSiCTZsrf7+/B+E+6UA9CoVgX8O1MSPTw==
+# CSqGSIb3DQEJBTEPFw0yNjEyMjIyMDAyMTBaMC8GCSqGSIb3DQEJBDEiBCAdWD85
+# 6kTGvGHPOFg49jCeK8wwZfVqDmijxdV2h6HPZzANBgkqhkiG9w0BAQEFAASCAgAr
+# +LDLP6hdrfKJtCfgx7wzpRRT48EvQPJuc0UdCArajLhGcifZOJ/lvIyti0mx8jAh
+# mdCQp8eeHWuNUHd02LT+O7P9xqff8BgDnU1ZQDe3bFrSS1csyNMD0dBjQPr/I3tj
+# 3QLrJWv1FVuVKBjdRbzMEH1NwVG+AhXAjaZe2aOquNtMOuYBIg/wxcC73zMkHbHx
+# NHdQ9So8Tc1e1ha1roCXR9KsRrDZtD6eTt+EAS1w8X/1oSD/JOwElaEWWY55GXuV
+# sajy/CTprTzhrsu4mQ8i2hDxGf9IDdsVtiUX9hNH4h5jrhL4O4hqmzawF8fG779d
+# Mv8bsWCs1jee13bzGyrrrhw63xlxTmRQ1b3ZpS+cZ6nbBW512awAqPX9VDrjUWHU
+# 1131YlXNFzH/ErZEaDRRQgAC8XoE0cDds9yhBRFDUppVV05C7kKbroUSPHO6qvGS
+# NbgUGeQr0A6XeQXlz8y2CmtXt6xpNIYxCmoza3qUmjjWmVNohYGylwpR2GCI+a42
+# zbvvp2SIviJvQGBWc2FgCu0F8vIX9jkAISqJ+gX344C69juPRaNuevHK59uUpbe1
+# dMZZnOfwtlQwBTMoi+ENKIavWRWA4NZOlGo0IfHQafzbfdreQVEbq2lQHWKHIgKV
+# DfE56+wL8t5kpE64f7+24FKAvEhUdaMuy2iguNwDnQ==
 # SIG # End signature block
