@@ -43,7 +43,7 @@
     v2.0.9 - Install SentinelOne agent (Install-SentinelOne): skips devices that already have it or run another
              antivirus, checks the installer's SentinelOne signature (and SHA-256 for a download), installs silently
              with the site token (never logged), confirms the agent service is running, never reboots.
-    2026-12-22 - 2.0.12: SYSVOL repair finds a missing SYSVOL scripts folder (no NETLOGON) and adds RepairNetlogon.
+    2026-12-22 - 2.0.12: SYSVOL repair finds a missing SYSVOL scripts folder (no NETLOGON) and adds RepairNetlogon + AuthSyncSingle (only DC, 4012).
     2026-12-21 - SYSVOL / NETLOGON / DFSR repair (Invoke-SDSISysvolRepair): diagnose every DC + guided fixes;
              M365 IR: Sigma mailbox compromise check (Invoke-SDSIM365CompromiseCheck), read-only.
     v2.0.8 - Stale domain controller check / cleanup (Remove-StaleDomainController): finds DCs that are gone but
@@ -516,12 +516,13 @@ function Invoke-SysvolRepair {
     Write-Host '  Run on a DC as Domain Admin. Diagnose is read-only and prints the exact fix for what it finds:'
     Write-Host '  ResetSysvolReady (shares missing, SYSVOL fine), Resume (2213), NonAuthSync (4012 / broken copy on one DC),'
     Write-Host '  RemoveStaleMember (removed DC still in SYSVOL topology), FrsMigrate (FRS -> DFSR, one step per run),'
-    Write-Host '  RepairNetlogon (NETLOGON not shared - e.g. the SYSVOL scripts folder is missing).'
+    Write-Host '  RepairNetlogon (NETLOGON not shared - e.g. the SYSVOL scripts folder is missing),'
+    Write-Host '  AuthSyncSingle (the domain''s ONLY DC stopped replicating SYSVOL - 4012 - authoritative sync).'
     Write-Host '  Each fix asks for a typed YES and backs up SYSVOL first. Authoritative restores are NOT done by the tool.' -ForegroundColor DarkGray
-    $m = "$(Read-Default 'Mode (Diagnose / ResetSysvolReady / Resume / RepairNetlogon / NonAuthSync / RemoveStaleMember / FrsMigrate)' 'Diagnose')"
-    if ($m -notmatch '^(?i)(Diagnose|ResetSysvolReady|Resume|RepairNetlogon|NonAuthSync|RemoveStaleMember|FrsMigrate)$') { Write-Host '  Unknown mode.' -ForegroundColor Yellow; return }
+    $m = "$(Read-Default 'Mode (Diagnose / ResetSysvolReady / Resume / RepairNetlogon / AuthSyncSingle / NonAuthSync / RemoveStaleMember / FrsMigrate)' 'Diagnose')"
+    if ($m -notmatch '^(?i)(Diagnose|ResetSysvolReady|Resume|RepairNetlogon|AuthSyncSingle|NonAuthSync|RemoveStaleMember|FrsMigrate)$') { Write-Host '  Unknown mode.' -ForegroundColor Yellow; return }
     $p = [ordered]@{ Mode = $m; OutRoot = (Get-OutDir 'SysvolRepair') }
-    if ($m -match '^(?i)(ResetSysvolReady|Resume|RepairNetlogon|NonAuthSync)$') { $p.Target = "$(Read-Default 'DC to fix (name from the Diagnose report)' '')"; if (-not $p.Target) { return } }
+    if ($m -match '^(?i)(ResetSysvolReady|Resume|RepairNetlogon|AuthSyncSingle|NonAuthSync)$') { $p.Target = "$(Read-Default 'DC to fix (name from the Diagnose report)' '')"; if (-not $p.Target) { return } }
     if ($m -match '^(?i)NonAuthSync$') { $p.Source = "$(Read-Default 'Healthy DC to copy from (blank = the one Diagnose picks)' '')" }
     if ($m -match '^(?i)RemoveStaleMember$') { $p.Member = "$(Read-Default 'Stale SYSVOL member name (from the Diagnose report)' '')"; if (-not $p.Member) { return } }
     Invoke-Tool 'Invoke-SDSISysvolRepair' $p | Out-Null
@@ -27708,6 +27709,11 @@ $Script:Payloads['Invoke-SDSISysvolRepair'] = @'
                                                 Netlogon on each DC whose NETLOGON is still missing. Refused unless SYSVOL replication is
                                                 normal (DFSR state 4) and SYSVOL holds the GPO files. Logon scripts that were in the old
                                                 folder are NOT brought back - restore them from backup.
+        -Mode AuthSyncSingle     [-Target <DC>] the domain has ONE DC and its SYSVOL replication stopped (4012 after its old partner
+                                                went away, or DFSR state 5) while its SYSVOL is complete (every GPO folder present):
+                                                backs up SYSVOL, removes SYSVOL topology members that are not DCs, then the authoritative
+                                                sync on that DC (msDFSR-Enabled FALSE + msDFSR-Options 1, restart DFSR, 4114; enable, 4602).
+                                                Refused with more than one DC, FRS, or GPO folders missing.
         -Mode RemoveStaleMember  -Member <name> SYSVOL topology member of a DC that no longer exists: SYSVOL backup, then removes
                                                 that member object (refused if <name> is still a domain controller).
         -Mode FrsMigrate         [-State 1|2|3] SYSVOL still on FRS: moves the FRS -> DFSR migration ONE step (Prepared, Redirected,
@@ -27718,7 +27724,7 @@ $Script:Payloads['Invoke-SDSISysvolRepair'] = @'
 
     Output: C:\temp\SysvolRepair\<date-time>\ report.txt, findings.csv, log.txt (+ SYSVOL backups before a fix).
 
-.PARAMETER Mode     Diagnose | ResetSysvolReady | Resume | RepairNetlogon | NonAuthSync | RemoveStaleMember | FrsMigrate
+.PARAMETER Mode     Diagnose | ResetSysvolReady | Resume | RepairNetlogon | AuthSyncSingle | NonAuthSync | RemoveStaleMember | FrsMigrate
 .PARAMETER Target   The DC to fix (ResetSysvolReady, Resume, NonAuthSync).
 .PARAMETER Source   NonAuthSync: the healthy DC to check against (default: picked by Diagnose).
 .PARAMETER Member   RemoveStaleMember: name of the DC object in the SYSVOL topology.
@@ -27729,7 +27735,7 @@ $Script:Payloads['Invoke-SDSISysvolRepair'] = @'
 .PARAMETER OutRoot  Output folder root (default C:\temp\SysvolRepair).
 .PARAMETER Noc      Sigma NOC / N-central mode (runs as SYSTEM on ONE DC): only this DC is read or changed - no WinRM to the other DCs.
                     Prints one line 'SVRP,{json}' first (N-central keeps ~500 characters): the DC's SYSVOL state, the fixes this DC
-                    can take unattended (Fx: Resume, ResetSysvolReady, RepairNetlogon) and the ones that need a technician (Mn).
+                    can take (Fx: Resume, ResetSysvolReady, RepairNetlogon, AuthSyncSingle) and the ones that need a technician (Mn).
                     Fix modes in -Noc work on this DC only (-Target defaults to it) and need -Force; NonAuthSync, RemoveStaleMember
                     and FrsMigrate are refused (they need the whole domain - run them interactively).
 
@@ -27746,7 +27752,7 @@ $Script:Payloads['Invoke-SDSISysvolRepair'] = @'
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Diagnose', 'ResetSysvolReady', 'Resume', 'RepairNetlogon', 'NonAuthSync', 'RemoveStaleMember', 'FrsMigrate')][string]$Mode = 'Diagnose',
+    [ValidateSet('Diagnose', 'ResetSysvolReady', 'Resume', 'RepairNetlogon', 'AuthSyncSingle', 'NonAuthSync', 'RemoveStaleMember', 'FrsMigrate')][string]$Mode = 'Diagnose',
     [string]$Target = '',
     [string]$Source = '',
     [string]$Member = '',
@@ -27758,7 +27764,7 @@ param(
     [switch]$Noc
 )
 $ErrorActionPreference = 'Stop'
-$Version = '2026.12.22.1'
+$Version = '2026.12.22.2'
 $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $OutDir = Join-Path $OutRoot $Stamp; New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $LogFile = Join-Path $OutDir 'log.txt'
@@ -27893,7 +27899,8 @@ function Get-Analysis($D, $F) {
         if ($x.Healthy -or $emptyAll -or $F.Mode -eq 'FRS') { continue }
         $broken = @($out | Where-Object { $_.DC -eq $x.Name -and $_.Fix -match 'resync line below' }).Count
         if (-not $broken) { continue }
-        if ($healthy.Count) { Add-F 'high' $x.Name "Re-pull SYSVOL from a healthy DC ($(@($healthy | ForEach-Object { $_.Name }) -join ', ') $(if ($healthy.Count -gt 1) { 'are' } else { 'is' }) healthy)" "$(& $cmd "-Mode NonAuthSync -Target $($x.Name) -Source $($healthy[0].Name)")" }
+        if ($DcNames.Count -eq 1 -and $F.Mode -eq 'DFSR' -and -not @($x.Missing).Count -and $x.PolicyFiles -gt 0) { Add-F 'high' $x.Name 'Only DC in the domain - its SYSVOL is complete, so make it the master copy again (authoritative sync)' "$(& $cmd "-Mode AuthSyncSingle -Target $($x.Name)")" }
+        elseif ($healthy.Count) { Add-F 'high' $x.Name "Re-pull SYSVOL from a healthy DC ($(@($healthy | ForEach-Object { $_.Name }) -join ', ') $(if ($healthy.Count -gt 1) { 'are' } else { 'is' }) healthy)" "$(& $cmd "-Mode NonAuthSync -Target $($x.Name) -Source $($healthy[0].Name)")" }
         else { Add-F 'high' $x.Name 'No healthy DC to copy SYSVOL from - needs an AUTHORITATIVE restore (manual, reviewed)' "Pick the DC with ALL GPO folders ($(@($ok | Sort-Object { @($_.Missing).Count }, { -$_.PolicyFiles } | Select-Object -First 1 | ForEach-Object { $_.Name }))); back up its SYSVOL; on its SYSVOL Subscription set msDFSR-Enabled=FALSE + msDFSR-Options=1, other DCs msDFSR-Enabled=FALSE; restart DFSR everywhere (4114); enable it (4602), then the others (4614 -> 4604). Ask before doing this." }
     }
     if (-not @($out | Where-Object { $_.Sev -in 'high', 'medium' }).Count) { Add-F 'ok' '(all DCs)' "SYSVOL and NETLOGON look healthy on every DC ($($F.Mode); $gpoN GPOs, all present)" '' }
@@ -27977,7 +27984,9 @@ function Get-NocState($x, $F) {
     if (-not $sv -and -not $frs -and $x.RfState -eq 4 -and $x.PolicyFiles -gt 0 -and -not $miss -and -not $p -and -not $s) { $fx.Add('ResetSysvolReady') }
     if (-not $frs -and $x.Dfsr -ne 'Running') { $mn.Add('StartDfsr') }
     if ($x.Netlogon -ne 'Running' -and -not $fx.Contains('RepairNetlogon')) { $mn.Add('StartNetlogon') }
+    $one = @($DcNames).Count -eq 1
     if ($gpo.Count -and $miss -ge $gpo.Count) { $mn.Add('Restore') }
+    elseif ($one -and -not $frs -and ($s -or $i -or $x.RfState -eq 5)) { if ($miss -or -not $x.PolicyFiles) { $mn.Add('Restore') } else { $fx.Add('AuthSyncSingle') } }
     elseif (-not $frs -and ($s -or $i -or $x.RfState -eq 5 -or $miss)) { $mn.Add('NonAuthSync') }
     if ($F.ReplFails -gt 0) { $mn.Add('ADRepl') }
     if (@($F.Stale).Count) { $mn.Add('RemoveStale') }
@@ -27985,7 +27994,7 @@ function Get-NocState($x, $F) {
     if (@($x.DupSerial).Count -or $x.DebugSerial) { $mn.Add('DupSerial') }
     [ordered]@{ V = $Version; Dc = "$($x.Name)"; Dom = $DomDns; M = "$($F.Mode)"; S = [int]$sv; N = [int]$nl; R = $x.SysvolReady; St = $x.RfState; Sc = [int][bool]$x.ScriptsDir
         G = "$(@($x.PolicyFolders).Count)/$($gpo.Count)"; Pf = [int]$x.PolicyFiles; P = [int]$p; X = [int]$s; I = [int]$i; Ds = "$($x.Dfsr)"; Ns = "$($x.Netlogon)"; Rf = [int]$F.ReplFails; Sl = @($F.Stale).Count
-        Fx = @($fx); Mn = @($mn); Dd = @($x.Dcdiag) }
+        Dcs = @($DcNames).Count; Fx = @($fx); Mn = @($mn); Dd = @($x.Dcdiag) }
 }
 function Write-NocLine {
     $o = $null
@@ -28008,6 +28017,46 @@ switch ($Mode) {
         if ($Noc) { $x = Get-DcData $Me; $script:NocF = Get-DomainFacts; $null = Show-Report @($x) $script:NocF (Get-Analysis @($x) $script:NocF); Set-NocResult 'OK' '' }
         else { $null = Invoke-Diagnose }
         Log "Diagnose only - nothing changed. Report: $(Join-Path $OutDir 'report.txt')" 'Cyan'
+    }
+
+    'AuthSyncSingle' {
+        $t = Get-TargetName
+        if ($DcNames.Count -ne 1) { Log "Refused: the domain has $($DcNames.Count) DCs ($($DcNames -join ', ')) - this is for a single-DC domain. With more DCs: -Mode NonAuthSync from a healthy one." 'Red'; exit 1 }
+        Step "Checking $t"
+        $x = Get-DcData $t; if (-not $x.Ok) { Log "Can't read $t ($($x.Err))." 'Red'; exit 1 }
+        $F = Get-DomainFacts
+        if ($F.Mode -ne 'DFSR') { Log "Refused: SYSVOL is replicated by $($F.Mode), not DFSR." 'Red'; exit 1 }
+        $gpo = @($F.Gpos | ForEach-Object { $_.Id }); $miss = @($gpo | Where-Object { @($x.PolicyFolders) -notcontains $_ })
+        if ($miss.Count -or -not $x.PolicyFiles) { Log "Refused: $t's SYSVOL is missing $($miss.Count) of $($gpo.Count) GPO folder(s) / has $($x.PolicyFiles) files - an authoritative sync would make the broken copy the master. Restore the Policies folders from backup first." 'Red'; exit 1 }
+        $st = Get-NocState $x $F
+        if (-not ($st.X -or $st.I -or $x.RfState -eq 5)) { Log "Nothing to do - SYSVOL replication on $t is not stopped (DFSR state $($x.RfState), no unresolved 4012)." 'Green'; Set-NocResult 'NOTHING' "SYSVOL replication not stopped (state $($x.RfState))"; break }
+        Confirm-Yes "Authoritative SYSVOL sync on $t, the only DC: back up SYSVOL, remove $(@($F.Stale).Count) stale SYSVOL member(s), set msDFSR-Enabled FALSE + msDFSR-Options 1, restart DFSR (4114), enable it again and restart DFSR (4602). SYSVOL / NETLOGON go offline for about a minute."
+        Backup-Sysvol $t | Out-Null
+        foreach ($m in @($F.Stale)) {
+            try { $o = Get-ADObject $m.DN -Properties ProtectedFromAccidentalDeletion; if ($o.ProtectedFromAccidentalDeletion) { Set-ADObject $m.DN -ProtectedFromAccidentalDeletion $false }; Remove-ADObject $m.DN -Recursive -Confirm:$false; Log "Removed stale SYSVOL member $($m.Name)." 'Green' }
+            catch { Log "Could not remove stale member $($m.Name) ($($_.Exception.Message)) - carrying on (it is not a DC, so it does not block the sync)." 'Yellow' }
+        }
+        $sub = Get-SubscriptionDN $t; $disabled = $false
+        try {
+            Step '1/2 Disable SYSVOL replication (authoritative)'
+            $at = Get-Date
+            Set-ADObject $sub -Replace @{ 'msDFSR-Enabled' = $false; 'msDFSR-Options' = 1 }; $disabled = $true
+            Invoke-OnDc $t { Restart-Service DFSR -Force; Start-Sleep -Seconds 5; $null = dfsrdiag pollad 2>&1 }
+            $ev = Wait-DfsrEvent $t @(4114) $at ([Math]::Min($WaitMinutes, 10))
+            if ($ev.Count) { Log "4114 at $($ev[0].TimeCreated) - SYSVOL replication disabled." 'Green' } else { Log 'No 4114 within the wait - enabling again anyway (never leave SYSVOL disabled).' 'Yellow' }
+        } finally {
+            if ($disabled) {
+                Step '2/2 Enable SYSVOL replication (this DC is the master copy)'
+                $at2 = Get-Date
+                Set-ADObject $sub -Replace @{ 'msDFSR-Enabled' = $true }
+                Invoke-OnDc $t { Restart-Service DFSR -Force; Start-Sleep -Seconds 5; $null = dfsrdiag pollad 2>&1 }
+            }
+        }
+        $ev = Wait-DfsrEvent $t @(4602) $at2 ([Math]::Min($WaitMinutes, 10))
+        Start-Sleep -Seconds 5; $sh = Test-Shares $t
+        if ($ev.Count) { Log "4602 at $($ev[0].TimeCreated) - SYSVOL initialized authoritatively on $t." 'Green'; Set-NocResult 'DONE' "authoritative sync done (4602 at $($ev[0].TimeCreated.ToString('g')))$(if (-not $sh) { ' - but SYSVOL / NETLOGON not shared yet' }); SYSVOL backup in C:\temp\SYSVOL-backup-$Stamp" }
+        else { Log 'No 4602 yet - check the DFS Replication log on the DC (msDFSR-Enabled is TRUE again).' 'Yellow'; Set-NocResult 'FAILED' 'replication re-enabled but no event 4602 within 10 minutes - check the DFS Replication log on the DC' }
+        Log 'dcdiag DFSREvent keeps failing for 24 h because of the old 4012 events.' 'Cyan'
     }
 
     'RepairNetlogon' {
@@ -29278,8 +29327,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDu7MUjdvs5ieMX
-# j94LqzK2bR73qarRxSXvCJkOvVPyA6CCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC/zx+aGiO9xKzl
+# f5/LrWvPnzte/8fAhIVbiUZZU3zbJqCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -29416,33 +29465,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCDwytbCdtDXXtGXdg2IOkvCfBMHTAKAFYUODLMXGX2e/jANBgkqhkiG9w0BAQEF
-# AASCAgB1qD+Vrlt8deLMQhGsATpZarzBGF+KRN1SVjpnYmD2qRhHN/iTSCssZfMn
-# NlPgweRKOSiNXB7pfDyE8HrtA+a3dDuu7ZIyEgCSi4coUOKcFtxPFFi6FTaso62E
-# uk1AmspkzmRcX5SNe7eVWbkwldGuqyEaBQ/mSkuj8KHlnemHnP8oOeaVfdqdze7I
-# cEiLrOmCc3RVUHvNs4O99n0mANPd5LCYTw87r6aHq7Zw5oipp5GkTzMUMOJ5F5EK
-# TtVPEv3csULvIRD1W3D6bvh11iCnS60AZnewjS1uw7H4K5rIO+9TMvXx9O0fWXnw
-# qJGdqqnRwnS3DhmzfeNJhQWx73b8lQiyl0SxNXmRHnuBDvbwJujVUSQno043HIwT
-# CzAdSQMIxE8vvhugO5AITcgEtH1BX7TOsiT1rgpSewsNZWteEjyukA5Nfr60mvOE
-# zqIh4eqKHlU3o46As2KQ4hy3juUWb0Gt0r/FXMNmAn9A+0I6ky8T70B53l5qH1o9
-# wMZgb1EuEVziMoQe5hJH7Q8QZEcuJoYhDoKnnwokOfOJnHrtWwT7yQ++O8lVxipR
-# D23dY/ptrK7mfNGFNXrwC0dHusjKSCQRpOICMK1kggVCXNHyVWlom74W8EjSmf0t
-# LzQ0G/oWsZ8bVgjsQkTIs26Ob6w9KtkPaKQ7InuOOx2OZEwxR6GCAyYwggMiBgkq
+# BCC/LSsBsrGdcuw2r52vmE2YcOz6JEMNpCzVZU6ewdMIHzANBgkqhkiG9w0BAQEF
+# AASCAgB7VIWlJcLoBhQ34XF0VWHZQpV618UhSiFF/kf+ca6QLmg6syWPSy/0euEG
+# PsVqrVipQtpvk1JwJWGBo5T60tqsyZtLZss0Lpyf2cK2XpwvPZUCZBD+Je+fJILE
+# gCLA8AUbL80uW1CxR4LOBO9XRcNsLq7iwt7UuVP52glWw4r3C4VgUVAXg8+ndXnI
+# P//nA+7s2UOPtrvsChjO8AF5KaVRrRnlYhKGrn9dV3VMfmudUI6J5NplWDxYRGU3
+# Bob7yc3Su35r28KW1gX/uIZpOOAiQMoM5+yDqzUvmx8D6CucXPfsDElT5jn6xBzn
+# 9LRlx4ejv4LKY87jRO16L9sEWnVrk5e3knX9ZqvOOMPItVjMyp5CAUtngliEsikc
+# db2DCOfGWM18k5GlLuBu/O5rgYNrn83sqgUaiZ6rssY1/KePQaVRk3y41uwVYRUs
+# zIP9UcuaMe6/V6hxfDxxnSOHZsmUuqQnn/w1TCbf46pjrtVeX94waK+xUB3pna4W
+# R+36/4txVL/szypR1Qq3BxnyB8EeulYVb76VF7B4FdHaKQs3BS7r+5TQzR7qXsu4
+# ErmS1aGjBU8e7b+tisB7jfhF5PkmDG2CT9340+Kuafo1CasLO0MXYcUhEgvC/UUC
+# Dbegh40p1/rOGuRvG7rsDQ7mxHmKcr/tbkkOk7yKSSTKzKOYTqGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMjIyMTAyMTFaMC8GCSqGSIb3DQEJBDEiBCAHnhaj
-# Ll2u6n3HfskW0WkKLpWdMjWLtwUUq68ttC73zzANBgkqhkiG9w0BAQEFAASCAgCc
-# t+R92H1eLLMWfe6DNWR8BCbZqdlW+jQNg2j92+7N100ueW6hiZrkYzIMIwwzJ3iX
-# t7PFYNhmBdWiSTXolzPHnzN36XtmMVtBF82LgaeR4H1t1h8SOf212km6MA8RBZSM
-# 1QC52x7gCU328fTtY1sHKoZgdnpvhSfJht4XwIRUIDanPaeei3xZ/fjllkH48H9v
-# Nc0sQF3qHMYEyW2tsblLZEEJB8+hwmQoTvZsy9x3uyfX1/o7fZrYVbsCJyy1USTJ
-# K2ZXbP8QcLjx/ZEmHJAurF79BB20hDmufus4q+pKM+kP5PjuMmz5pEjMoYzCycGA
-# nWa8ZYjd/vojEAD44K6BatulY8k1c+FRehclMaT+owaQC6lPAYI39JO1kADdyOyu
-# Deyubt6iauB18tnAuSoGemlswb18J8xSEkisSm+d9Hv8CjPvSPcqkhhqDLUh4E7O
-# Vtdci8dzGNEsAo/ZP0gRlxSBWlOjjod8FkRznFafgqpy1nzJOduOA2rvBmjIpJ1O
-# 53bHazO0FZ0oaKweO873yf8P6bfrNvhq+PuLrjs3fl1Y1+BpbnkGV5dLn1qFsyAr
-# idUX0YrG9WaNe8p23KhyHth/04IIHau0Xp6IJ28CdcOs1xS6R9ka82CkPzkTioEL
-# m7JEI8SMRXPCN/V+G3Si8/JGW+SfvDnahJB+rPNPsA==
+# CSqGSIb3DQEJBTEPFw0yNjEyMjIyMTMyMTFaMC8GCSqGSIb3DQEJBDEiBCBGGV+m
+# 22TM531PNY+g4lY92Rvp1/YEfKYIUwQv/7k4RDANBgkqhkiG9w0BAQEFAASCAgCt
+# LtxLSu1Ol3dIu4jATWffR7BJRxi/n10uVfuKpncFFaooPdFOXVTB9Y85CZABB0Sn
+# HhHTwkx6py2BTbOxDyb9w0LtHaVxxoJ2cmsw3CzOxx/4ZcncPaLzlb2NFUpsqvM3
+# +hUW8OEMiwQfihWGtB2f/a0njr3nLzdC6K8ZrVBGmam7owJw8QdCkA6cw/3ZF/B4
+# zqPtsv+mAhuNWK0QwV3RBDLes4rrs9XyNJVYzhd83yCNYjQ2y+5U2Al8ZzX/lYci
+# hRuNgT8F/15UaNqfoKcTWGv++i5oVGEBycz73rkx/6qVWRGf72CDnCsh1IbCX9K1
+# VOCP8/AK0M8lhNO54guOUJuRrLCCwGnfbgEv9TpaA/8nm2dicooGCzEMa7LV59a5
+# G7maIyvjfWzIbprcGKS04bXF5eE02mfnMz455MI5gAHXTpRMPHb5DR/02DRsNPQi
+# gi6UgC2C5ERddx2BrE6+K4yWLXwIOcYXJeQoPNFCKkionTccw4KG/Sh6N27DT0ie
+# lhvS/BhJCBXS7tSyVzH8BA/SPi+yxgt008LMKI0pXP9htXxVKHPJ6vZ6wB27HTJU
+# LEJyIlIc5t+7hgK2AP+4F0MIB3YwO1XUrLThDI0occLdLEnHLceMw80BntH/qLzm
+# +WxQcKaVONMwuyr/cIpffZ47DG9boCj3Yaew5lkpRg==
 # SIG # End signature block
