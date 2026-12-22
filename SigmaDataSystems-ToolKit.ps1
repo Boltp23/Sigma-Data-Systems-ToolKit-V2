@@ -22743,7 +22743,7 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
     short "fu" command left on the machine to check on it from N-central's command line.
 
 .DESCRIPTION
-    Prepared by Sigma Data Systems Inc.  Universal - no client or machine specific values.   Version 3.3 (2026-12-22).
+    Prepared by Sigma Data Systems Inc.  Universal - no client or machine specific values.   Version 3.4 (2026-12-22).
 
     How each starting version is upgraded:
       Windows 11 24H2 / 25H2 (26100 / 26200) -> 26H2 enablement package (KB5121794): ~200 KB, ~5 min, ONE restart.
@@ -22825,8 +22825,9 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Check', 'Upgrade', 'Status', 'Watch', 'Log', 'SetupLog', 'Errors', 'History', 'Reboot', 'AbortReboot', 'Cancel', 'Help', 'Background', 'Verify', 'Repair', 'RepairRun', 'RepairStatus')]
+    [ValidateSet('Check', 'Upgrade', 'ErrorsPage', 'Status', 'Watch', 'Log', 'SetupLog', 'Errors', 'History', 'Reboot', 'AbortReboot', 'Cancel', 'Help', 'Background', 'Verify', 'Repair', 'RepairRun', 'RepairStatus')]
     [string]$Mode = 'Check',
+    [int]$Page = 1,                             # -Mode ErrorsPage: which piece of the saved error report
     [int]$Count = 0,                            # fu log / setuplog: lines; fu watch / reboot: minutes; fu history: entries
     [string]$MediaPath,                         # ISO, or folder with setup.exe (UNC or local), or https:// link to the ISO - full upgrades
     [string]$EkbPath,                           # enablement package .msu (UNC or local) - 24H2/25H2 -> 26H2
@@ -22907,6 +22908,7 @@ function Publish-Result($h) {
 function Finish([string]$fRes, [string]$fAct, [string]$fWhy, [int]$code) {
     $j = [ordered]@{ V = 2; From = $script:FromName; B = $script:BuildStr; To = $TargetName; Act = $fAct; Res = $fRes }
     if ($null -ne $script:Pct) { $j.Pct = $script:Pct }
+    try { $ts = Read-State; if ($ts -and "$($ts.Started)") { $j.Tried = "$($ts.Started)"; $j.TriedRes = "$($ts.Res)" } } catch { }   # lets the NOC tell 'Setup failed' from 'the upgrade never ran here'
     if ($fWhy) { $j.Why = $(if ($fWhy.Length -gt 200) { $fWhy.Substring(0, 197) + '...' } else { $fWhy }) }
     Write-Output ('FEATUPG,' + ($j | ConvertTo-Json -Compress))
     Write-Output ''
@@ -23125,6 +23127,7 @@ function Show-Status {
     $Lines.Add("Feature upgrade - $env:COMPUTERNAME")
     $Lines.Add(("  Windows      : {0} {1} {2}  build {3}   (target {4})" -f $OsName, $Edition, $script:FromName, $script:BuildStr, $TargetName))
     $Lines.Add(("  State        : {0}{1}" -f $i.Res, $(if ($st -and $st.Act) { "   ($($st.Act) upgrade from $($st.Source))" })))
+    if ($st -and "$($st.Activity)" -like 'Downloading*' -and -not (Get-SetupProcs).Count) { $Lines.Add("  Download     : $($st.Activity) (Setup starts when it is done)") }
     if ($st -and $st.Started) {
         $s = [datetime]$st.Started; $e = if ($st.Ended) { [datetime]$st.Ended } else { $null }
         $done = "$($i.Res)" -notin 'RUNNING', 'STARTED'
@@ -23145,6 +23148,7 @@ if ($Mode -eq 'Status') {
     $i = Show-Status
     $why = if ($i.State -and $i.State.Why) { "$($i.State.Why)" } elseif ($i.Res -eq 'UPGRADED') { "Now on $OsName build $script:BuildStr" } else { '' }
     if ($i.Res -eq 'RUNNING' -and $i.Prog.Activity) { $why = "Setup: $($i.Prog.Activity)" }
+    if ($i.State -and "$($i.State.Activity)" -like 'Downloading*' -and -not (Get-SetupProcs).Count) { $why = "$($i.State.Activity)" }
     $Lines.Add(''); $Lines.Add('Last log lines:'); foreach ($l in @(Get-Content -LiteralPath $LogFile -Tail 5 -ErrorAction SilentlyContinue)) { $Lines.Add("  $l") }
     Finish $i.Res $(if ($i.State) { "$($i.State.Act)" } else { 'None' }) $why $(if ($i.Res -eq 'FAILED') { 20 } else { 0 })
 }
@@ -23168,7 +23172,20 @@ if ($Mode -eq 'SetupLog') {
     if (-not $src) { 'No Windows Setup log on this machine (Setup has not run, or its folder was cleaned up).'; exit 0 }
     "== $src  (last written $((Get-Item -LiteralPath $src).LastWriteTime))"; Read-Tail $src 128 | Select-Object -Last $n; exit 0
 }
+$ErrFile = Join-Path $WorkDir 'errors-report.txt'
+function Get-ErrPages {   # the saved Errors report as gzip + base64 pieces of 420 characters (N-central keeps only ~500 characters of a task's output)
+    $txt = [IO.File]::ReadAllText($ErrFile); $ms = New-Object IO.MemoryStream; $gz = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionMode]::Compress)
+    $raw = [Text.Encoding]::UTF8.GetBytes($txt); $gz.Write($raw, 0, $raw.Length); $gz.Close(); $b64 = [Convert]::ToBase64String($ms.ToArray())
+    $id = '{0:x8}' -f ([int64]((Get-Item -LiteralPath $ErrFile).LastWriteTimeUtc.Ticks / 10000000) -band 0xFFFFFFFFL)
+    [pscustomobject]@{ Id = $id; B64 = $b64; N = [int][Math]::Ceiling($b64.Length / 420) }
+}
+if ($Mode -eq 'ErrorsPage') {
+    if (-not (Test-Path -LiteralPath $ErrFile)) { Write-Output 'FUERP,none - run -Mode Errors first'; exit 0 }
+    $ep = Get-ErrPages; if ($Page -lt 1 -or $Page -gt $ep.N) { Write-Output "FUERP,none - page $Page doesn't exist (1-$($ep.N))"; exit 0 }
+    $s0 = ($Page - 1) * 420; Write-Output ("FUERP,{0},{1},{2},{3}" -f $ep.Id, $Page, $ep.N, $ep.B64.Substring($s0, [Math]::Min(420, $ep.B64.Length - $s0))); exit 0
+}
 if ($Mode -eq 'Errors') {
+    $rep = & {
     $st = Read-State
     if ($st) { "Result : $($st.Res) - $($st.Why)"; if ($st.Diag) { "SetupDiag : $($st.Diag)" } } else { 'No upgrade recorded on this machine.' }
     $err = if (Test-Path -LiteralPath $SetupErr) { $SetupErr } else { Get-ChildItem (Join-Path $WorkDir 'setup-logs'), (Join-Path $WorkDir 'compat-logs') -Recurse -Filter 'setuperr.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName }
@@ -23176,6 +23193,10 @@ if ($Mode -eq 'Errors') {
     $sdr = Join-Path $WorkDir 'setupdiag\SetupDiagResults.log'
     if (Test-Path -LiteralPath $sdr) { ''; "== SetupDiag report ($sdr)"; Get-Content -LiteralPath $sdr -TotalCount 30 }
     ''; 'Last log lines:'; Get-Content -LiteralPath $LogFile -Tail 8 -ErrorAction SilentlyContinue
+    }
+    $full = (@($rep) | ForEach-Object { "$_" }) -join "`r`n"
+    try { [IO.File]::WriteAllText($ErrFile, $full, (New-Object Text.UTF8Encoding($false))); $ep = Get-ErrPages; Write-Output ("FUERR,{0},{1}" -f $ep.Id, $ep.N) } catch { }
+    $full
     exit 0
 }
 if ($Mode -eq 'History') {
@@ -23593,6 +23614,19 @@ try { [IO.File]::WriteAllText($SelfCopy, $SelfText, (New-Object Text.UTF8Encodin
 $cfg = [ordered]@{ MediaPath = $(if ($src -like 'media *') { $MediaPath } else { '' }); AssistantUrl = $AssistantUrl; Reboot = [bool]$Reboot
     RebootDelayMinutes = $RebootDelayMinutes; MaxHours = $MaxHours; TargetName = $TargetName; IgnoreHardwareCheck = [bool]$IgnoreHardwareCheck; ResultShare = $script:Share }
 ($cfg | ConvertTo-Json) | Set-Content -LiteralPath $RunnerCfg -Encoding UTF8
+# Leftovers of an earlier failed attempt (C:\$WINDOWS.~BT, C:\$GetCurrent) can make the next Setup mix files of two builds
+# and crash (seen: 0xC06D007F WIMGAPI, DebugSetupCrash). Clean them first - never while Setup runs or an upgrade is staged.
+$staged = (Test-Path "$env:SystemDrive\`$WINDOWS.~BT\Sources\SafeOS") -and ((Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or (Test-Path 'HKLM:\SYSTEM\Setup\MoSetup\Volatile'))
+if (-not $staged -and -not (Get-SetupProcs).Count -and -not ($prevSt -and "$($prevSt.Res)" -in 'DONE', 'RUNNING', 'STARTED')) {
+    foreach ($d in "$env:SystemDrive\`$WINDOWS.~BT", "$env:SystemDrive\`$GetCurrent", "$env:SystemDrive\`$WINDOWS.~WS") {
+        if (Test-Path -LiteralPath $d) {
+            Log "removing leftovers of an earlier upgrade attempt: $d"
+            & cmd.exe /c "rd /s /q `"\\?\$d`"" 2>$null | Out-Null
+            if (Test-Path -LiteralPath $d) { & takeown.exe /f $d /r /d y 2>$null | Out-Null; & icacls.exe $d /grant '*S-1-5-32-544:F' /t /c /q 2>$null | Out-Null; & cmd.exe /c "rd /s /q `"\\?\$d`"" 2>$null | Out-Null }
+            if (Test-Path -LiteralPath $d) { Log "  could not remove all of $d - Setup will try anyway" } else { Log '  removed' }
+        }
+    }
+}
 $state = [ordered]@{ Started = (Get-Date).ToString('s'); Act = 'Full'; From = $script:FromName; Build = $script:BuildStr; Source = $src; Res = 'STARTED'; Pct = 0; Why = '' }
 Save-State $state
 try {
@@ -29124,8 +29158,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAC0zYS3E9cbFwx
-# 0zlWHsyXRSZygP/No3iqie1YuvT/a6CCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDDAVd0BJgm3Gp4
+# GVQcAwF+J4UeGWhBfZ7vOo1m7CgoCaCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -29262,33 +29296,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCCRIom4kprYrq3H7ZVRnlGlN8ZgnjDbi7nxeWPq8/64iDANBgkqhkiG9w0BAQEF
-# AASCAgBmZg39evvIk7Vi980dAzXOMTDwblbvLYSN/FH2FY0Ll8bNqgK5VF+L15h1
-# 2j9hFhdwWrwj5+DuD7X2Ew4jXdSFpb4UL7m5qjaj4X4XMUvTY51x49wKrMMqDqXM
-# xdZb6LxF7PZQZ2grWa+2dKakcdHpmyYr+PBumQGlCKrhgvSg1D65PxUB4y8HtbNg
-# VzlluuK1oKlyp+zHow1JwesgZbvRtsaCNrorf1ryv2F36D5J3ahXZS+gsWJtQVSw
-# BYuvBLu+tfqIxBNmrKlzwmA6r8UlupQeerfbhg8TzNCK9+Vs2UzjIIt8XR47bJPG
-# IQtYfyHjhCsEjlmBnoKNhxNqT/9JFTfboxSllnq7f/AyN0ARRlJ35EssbQ7YJZS1
-# zEnSFnDnGGUBKtKiXHkwnBMRWUe1ThW0ynAbh6smD3vKAtvhilp3Vam9Rh0/WFh5
-# wOpbePk5mYbpJhBUIYdnk0eT3Y+Z/QgcuixBIz/ZcFna5CKZWWKnq9l+ddq3kdX+
-# mycS4AYLI+YuABC5Sea05r3I1cGuBeXSazsMyRroF2qzxsEWt9ODoTSikpwQ5/Gl
-# FRmOMgsOnf8MtpamqDIkUox8klsvUxC9No9uWpRdCLzQMxhHzJltDnkCcPG8hrR4
-# mC1K/ahpRkdrdGokUIxt2I2AvmT/Qkxv/qbZd7Ydivv2XSeT2KGCAyYwggMiBgkq
+# BCAdh2QsOEyvyHcP29AeVwLvNSOrA0zu4ztLOz3ItCUC2zANBgkqhkiG9w0BAQEF
+# AASCAgA7IrogVnk0ubEm+nePLYpd0qE5qELbpv3ZLDz3BtnOkEObGkiY5nxWKwfL
+# 6/YzyE9BYPk9PHwmwKB2GcCV+9vAeGykD65oRxgqu9rnFPZNP8KIfWgS4kgZHo/o
+# 07uwReRgQxC12aqYud6IR5+dK6PneF5HOXua3Tg98+SnyNAnMNoIvqkzElEbVY2t
+# K1L3zalrMH0Igcz24E2MlOxq3ysWlmcuO8Iz3mYteXym5nVOezqMjSSfV0iQ/SoY
+# S6bzi288JWFk7An2AkJwcQ6lFa/tsVBV/kYMniCuvLPFvfGMhs7rlADmB7gSMg1I
+# LxjtPBHxAqAzfl7/l1+fRwPreTESP7EVA1AbLIrP5D3lDotsLwKDzH20dswGNRzq
+# Lmt1h1Cq0fFZwaZSIz482NczahwPUoJoKWyCiq1yDn7q0ahoNMx9udGKEA4Wf7KW
+# EAJUjELHgQo6muGmrcdLy/MReARdVB4adyp0DLZiv88bSCErKo3BWbpAoYgBqU8G
+# emIWvmNgCf5fJR7L3WuzhLTuuTgaiss8T8cSgjsCPfuEcIDXp5qULQhhuAd8EGDU
+# 9IIotAG6qdnc9QLkBTcg8comormpyL2hkGYgJuIoTgYjHH5R+9I2h3+SCoWvb76I
+# H22kZpSRTWFq9JMenOelp6znGge3bi8kjjARvAfDsmhUDoxaEaGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMjIxNDAyMTZaMC8GCSqGSIb3DQEJBDEiBCBorQfD
-# iSjRb7e2W1Mmde+XedxVH4cZgKgImCwU1YP+VjANBgkqhkiG9w0BAQEFAASCAgAR
-# 8AnhovTyfGUwxrwtH4hBrfZWvWnIp1tGx42me56iKbNdT1ebBjDFXNwLTBAfToJm
-# NHapAgQHd5q7rlLxO7Mo8oXGkjb5a7xtwqFmGqs2Hz4XHWAuOiWw6hmda3cTT8ZR
-# U3QoPuShIei5ZwrbP1mm2NmI6qUAcUfqxc4RdmIPq2tQkWsBB4RsaQMQqMJ9Hf65
-# H4s74jDTgMG+L//Y2N5Oz75/mMHuYnFGbYVD/HCahwqB6X+A+B365AYM4XNxSiaz
-# nodxPTKPBtdDltTTtGiZJKE09CmKTjTUIntPoOcipfTHran9kgHEIC16tB9OJJTo
-# rkF2Lx7Q0MKKF/HRDj9uwiHPxWnrSh4QJncY2Lj1aCN8LB1Q+1sa7CLEgaHSzBqP
-# PbcH1GWGu12Qdf9GHFybCHieOSEQHeXQIMAWaUqnDJYRWm6CiWXAroufSoG2lysE
-# zr1beLTeEn+pBhqYeeWNTGB3VFK52QgS0JQDS+dyOLw+VeFxjw82M6y4H/35AyAq
-# ra8bQXAAQvH8tzG/TXe03bKbRhiKvUjmpluRtzSIfalwEd8m9ZHUQJBn7rD22Ef9
-# OfG4HA/nDjMIwwQAqjctEQwYjMHsK/FxOYW8jnPyQDTzzqc6VcTuxBVB+G2zcNKd
-# fw88ymqgaFcDsHm6L2iu6sBhs51a961qSO6tFr1UOw==
+# CSqGSIb3DQEJBTEPFw0yNjEyMjIxNTMyMTJaMC8GCSqGSIb3DQEJBDEiBCCdBiQS
+# sKfgC0RO5u0IGVnIWqF9KsgC/hiRCPJENvQDwjANBgkqhkiG9w0BAQEFAASCAgBB
+# xUWGt345TnLB7uzlFRP3ABHmaLoSRCCmiOPeBFMUmzwtBRxMKxf06tQxtJ0JzrC/
+# yse7TQR4RHjrjFG1kGdgaExbWwXZxTFHFp8CfsYpicUPNqcfReq/NRwknJuiLal3
+# m9/7TSJkeLSwX1+hNekO8StiXRVx/d5tmvK9V07XWM80A/HAFcxSHbo8yr7y3W0a
+# h3yIgDyBMM98Mj2vaofhObQw6UkH/lYITcAw/gzCTsT0b3iDB2EX6rZPW5eA6g4u
+# 9FnYf+vKTXAJmmKkRmm8RPKxtonwgSW5z68lg/DS1U96/JZbcxjyVOl1K30EW/iE
+# CTBXz0tx9FlWbXO2nD9WC1gc0HRdU6lfrbVdh6n5Cce7OyYnKmg096YLVT7HkQoN
+# R6ie4Y3u/W4eEiZuvi4I8+ujsibwaNIhm9fgPeHamxUc7H1nUcuNR5ag35xcJZre
+# BgIXXozTNQ099j7RNIEiQeQLMFIVh0jeUKpG0wPrwM9DxO5k517+yC+k79S2JrWY
+# OMeSKLKnE9KVOD/qPFfEeYHTlarN3nkrPk1nFfjyRAWsr/HFdAwtzeafz9V1aRIF
+# C9fhdezwMdwDFMOADt3/dzTTrmGn1SUobMQduErHJudzoVWv/f2fI23vpSX6wTUY
+# OwcUOeGTKv9m2u3vkd0Tn/i5dQfGmKTcIrMA0S08bA==
 # SIG # End signature block
