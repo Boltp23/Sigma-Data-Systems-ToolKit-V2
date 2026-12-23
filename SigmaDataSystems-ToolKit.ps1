@@ -93,7 +93,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Script:ToolkitVersion = '2.0.12'
+$Script:ToolkitVersion = '2.0.13'
 $Script:Auto = [bool]$SelfTest
 $Script:LastToolExit = $null
 $Script:OutRoot  = $OutputRoot
@@ -477,10 +477,16 @@ function Invoke-FeatureUpgrade {
     Write-Title 'Windows 11 feature upgrade to 26H2 (enablement package from 24H2/25H2, full upgrade from 21H2-23H2 / Windows 10)'
     Write-Host '  Check = pre-flight + hardware check, changes nothing (with an ISO path it also runs Setup''s compatibility scan, 5-15 min).'
     Write-Host '  Upgrade = do it. Status = result of the last background upgrade.'
+    Write-Host '  CU = 24H2 / 25H2 too old for the package (BLOCKED "missing the cumulative update"): install the latest cumulative update from Windows Update first, then the package.'
     Write-Host '  Also: Watch, Log, SetupLog, Errors, History, Reboot, Cancel  (the same as the "fu" command on the machine).'
-    $mode = "$(Read-Default 'Mode (Check / Upgrade / Status / Watch / Log / SetupLog / Errors / History / Reboot / Cancel)' 'Check')"
-    if ($mode -notmatch '^(?i)(check|upgrade|status|watch|log|setuplog|errors|history|reboot|cancel)$') { Write-Host '  Pick one of the modes listed.' -ForegroundColor Yellow; return }
-    $p = [ordered]@{ Mode = (Get-Culture).TextInfo.ToTitleCase($mode.ToLower()) }
+    $mode = "$(Read-Default 'Mode (Check / Upgrade / CU / Status / Watch / Log / SetupLog / Errors / History / Reboot / Cancel)' 'Check')"
+    if ($mode -notmatch '^(?i)(check|upgrade|cu|status|watch|log|setuplog|errors|history|reboot|cancel)$') { Write-Host '  Pick one of the modes listed.' -ForegroundColor Yellow; return }
+    $p = [ordered]@{ Mode = $(if ($mode -match '^(?i)cu$') { 'CumulativeUpdate' } else { (Get-Culture).TextInfo.ToTitleCase($mode.ToLower()) }) }
+    if ($p.Mode -eq 'CumulativeUpdate') {
+        $p.Reboot = Read-YesNo 'Restart automatically when the update is installed (10-minute warning)?' $true
+        $p.ThenUpgrade = Read-YesNo 'Then install the 26H2 enablement package by itself after that restart?' $true
+        if (-not (Confirm-Change 'Install the latest Windows 11 cumulative update from Windows Update on this PC.')) { return }
+    }
     if ($p.Mode -in 'Check', 'Upgrade') {
         $p.MediaPath = "$(Read-Default 'Windows 11 ISO or setup folder on a share (blank = Installation Assistant download)' '')"
         $p.EkbPath   = "$(Read-Default 'Enablement package .msu (KB5121794) on a share for 24H2/25H2 machines (blank = Microsoft download, no share needed)' '')"
@@ -22746,7 +22752,7 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
     short "fu" command left on the machine to check on it from N-central's command line.
 
 .DESCRIPTION
-    Prepared by Sigma Data Systems Inc.  Universal - no client or machine specific values.   Version 3.5 (2026-12-22).
+    Prepared by Sigma Data Systems Inc.  Universal - no client or machine specific values.   Version 3.6 (2026-12-23).
 
     How each starting version is upgraded:
       Windows 11 24H2 / 25H2 (26100 / 26200) -> 26H2 enablement package (KB5121794): ~200 KB, ~5 min, ONE restart.
@@ -22796,6 +22802,14 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
     From N-central's command line (cmd) just type fu ...  (it is installed as C:\Windows\fu.cmd).
     From PowerShell: & fu status, or powershell -NoProfile -Command "fu status".
 
+    Cumulative update first (24H2 / 25H2 below build .9278 - Check says BLOCKED "missing the cumulative update"):
+      -Mode CumulativeUpdate installs the newest Windows 11 cumulative update straight from Windows Update (online, not
+      WSUS / N-central approval - only that one update) in the background (task "SDSI-CumulativeUpdate"), then:
+        -Reboot       restarts when it is installed (10-minute warning)
+        -ThenUpgrade  after that restart a one-time startup task ("SDSI-FeatureUpgrade-AfterCU") installs the enablement
+                      package (-Mode Upgrade, with -Reboot if given) - so CU -> restart -> 26H2 -> restart in one go.
+      fu cu [-Reboot] [-ThenUpgrade]  does the same from N-central's command line. Check / fu status show its progress.
+
     Pre-flight checks: Windows Server, already current, pending restart (full upgrade), free space on C: (-MinFreeGB,
     default 25 / 3 GB), laptop on battery under 40%, an upgrade already running, Windows 11 hardware (TPM 2.0, UEFI,
     64-bit, 4 GB RAM, 64 GB disk, CPU per Windows' appraiser - a supported CPU generation overrides stale appraiser data), a TargetReleaseVersion pin, and in Check mode with
@@ -22804,6 +22818,7 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
 
     First line of output is one compact line for the NOC / N-central (fits the 500-character limit):
       FEATUPG,{"V":2,"From":"23H2","B":"22631.6199","To":"26H2","Act":"Full","Res":"RUNNING","Pct":62,"Why":"..."}
+    Act: eKB, Full, or CU (the cumulative update step of -Mode CumulativeUpdate).
     Res: CURRENT, SERVER, READY, STARTED, RUNNING, DONE (restart needed), UPGRADED, BLOCKED, FAILED, CANCELLED,
          INTERRUPTED (the background upgrade stopped without a result), NONE.
 
@@ -22824,11 +22839,13 @@ $Script:Payloads['Invoke-SDSIFeatureUpgrade'] = @'
 .EXAMPLE
     .\Invoke-SDSIFeatureUpgrade.ps1 -Mode Upgrade -MediaPath '\\server\share\Win11_26H2_x64.iso' -EkbPath '\\server\share\Windows11.0-KB5121794-x64.msu' -Reboot
 .EXAMPLE
+    .\Invoke-SDSIFeatureUpgrade.ps1 -Mode CumulativeUpdate -Reboot -ThenUpgrade      # 24H2 too old for the package: CU, restart, 26H2, restart
+.EXAMPLE
     fu watch 10
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Check', 'Upgrade', 'ErrorsPage', 'Status', 'Watch', 'Log', 'SetupLog', 'Errors', 'History', 'Reboot', 'AbortReboot', 'Cancel', 'Help', 'Background', 'Verify', 'Repair', 'RepairRun', 'RepairStatus')]
+    [ValidateSet('Check', 'Upgrade', 'ErrorsPage', 'Status', 'Watch', 'Log', 'SetupLog', 'Errors', 'History', 'Reboot', 'AbortReboot', 'Cancel', 'Help', 'Background', 'Verify', 'Repair', 'RepairRun', 'RepairStatus', 'CumulativeUpdate', 'CuBackground', 'AfterCu')]
     [string]$Mode = 'Check',
     [int]$Page = 1,                             # -Mode ErrorsPage: which piece of the saved error report
     [int]$Count = 0,                            # fu log / setuplog: lines; fu watch / reboot: minutes; fu history: entries
@@ -22847,6 +22864,7 @@ param(
     [int]$MinFreeGB = 0,                        # 0 = 25 GB full upgrade / 3 GB enablement package
     [int]$MinBatteryPercent = 40,
     [switch]$Reboot,
+    [switch]$ThenUpgrade,                       # -Mode CumulativeUpdate: install the enablement package after the CU restart
     [int]$RebootDelayMinutes = 10,
     [switch]$RemoveVersionLock,                 # delete a TargetReleaseVersion pin (a GPO may put it back)
     [switch]$IgnoreHardwareCheck,               # full upgrade: let setup decide instead of stopping on TPM / BIOS / RAM / disk / CPU
@@ -22869,10 +22887,11 @@ $SettingsPath = Join-Path $WorkDir 'settings.json'
 $RunnerCfg = Join-Path $WorkDir 'runner.json'
 $SelfCopy = Join-Path $WorkDir 'Invoke-SDSIFeatureUpgrade.ps1'
 $TaskName = 'SDSI-FeatureUpgrade'; $VerifyTask = 'SDSI-FeatureUpgrade-Verify'
+$CuTask = 'SDSI-CumulativeUpdate'; $AfterCuTask = 'SDSI-FeatureUpgrade-AfterCU'; $CuCfg = Join-Path $WorkDir 'cu.json'
 $SetupAct = "$env:SystemDrive\`$WINDOWS.~BT\Sources\Panther\setupact.log"
 $SetupErr = "$env:SystemDrive\`$WINDOWS.~BT\Sources\Panther\setuperr.log"
 $Lines = New-Object System.Collections.Generic.List[string]
-$Tag = if ($Mode -in 'Background', 'Verify', 'RepairRun') { "[$($Mode.ToLower())] " } else { '' }
+$Tag = if ($Mode -in 'Background', 'Verify', 'RepairRun', 'CuBackground', 'AfterCu') { "[$($Mode.ToLower())] " } else { '' }
 $ReadOnly = $Mode -in 'Status', 'Watch', 'Log', 'SetupLog', 'Errors', 'History', 'Help', 'RepairStatus'
 
 # ================================================================ shared helpers
@@ -23050,7 +23069,7 @@ if ($Mode -in 'Check', 'Upgrade' -and ($PSBoundParameters.ContainsKey('MediaPath
 }
 
 # the "fu" command: a copy of this script + fu.cmd (C:\Windows is on every PATH, incl. N-central's command line)
-if ($Mode -in 'Check', 'Upgrade', 'Status' -and -not $NoHelper) {
+if ($Mode -in 'Check', 'Upgrade', 'Status', 'CumulativeUpdate' -and -not $NoHelper) {
     try {
         if ($SelfText -and $PSCommandPath -ne $SelfCopy) { [IO.File]::WriteAllText($SelfCopy, $SelfText, (New-Object Text.UTF8Encoding($true))) }
         $cmd = @(
@@ -23065,6 +23084,8 @@ if ($Mode -in 'Check', 'Upgrade', 'Status' -and -not $NoHelper) {
             'if /i "%FUM%"=="errors" goto one',
             'if /i "%FUM%"=="cancel" goto one',
             'if /i "%FUM%"=="abortreboot" goto one',
+            'if /i "%FUM%"=="cu" set "FUM=CumulativeUpdate"',
+            'if /i "%FUM%"=="CumulativeUpdate" goto pass',
             'if /i "%FUM%"=="check" goto pass',
             'if /i "%FUM%"=="upgrade" goto pass',
             'if "%~2"=="" goto one',
@@ -23097,7 +23118,8 @@ if ($Mode -eq 'Help') {
         'fu abortreboot        cancel a scheduled restart',
         'fu cancel             stop a running upgrade (nothing has been changed until the restart)',
         'fu check              re-check with the remembered media / package paths',
-        'fu upgrade [-Reboot]  start the upgrade with the remembered paths'
+        'fu upgrade [-Reboot]  start the upgrade with the remembered paths',
+        'fu cu [-Reboot] [-ThenUpgrade]   24H2 / 25H2 below .9278: install the latest cumulative update first (then the package)'
     )
     $h | ForEach-Object { Write-Output $_ }; exit 0
 }
@@ -23105,16 +23127,17 @@ if ($Mode -eq 'Help') {
 function Get-StatusInfo {
     $st = Read-State; $procs = Get-SetupProcs; $prog = Get-SetupProgress
     $res = if ($Build -ge $TargetBuild) { 'UPGRADED' } elseif ($procs.Count) { 'RUNNING' } elseif ($st) { "$($st.Res)" } else { 'NONE' }
-    if ($res -in 'STARTED') { $res = $(if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) { 'RUNNING' } else { 'STARTED' }) }
+    $bgName = if ($st -and "$($st.Act)" -eq 'CU') { $CuTask } else { $TaskName }   # 3.6: the cumulative update runs in its own task
+    if ($res -in 'STARTED') { $res = $(if (Get-ScheduledTask -TaskName $bgName -ErrorAction SilentlyContinue) { 'RUNNING' } else { 'STARTED' }) }
     # state says it's running, but there's no Setup process and no background task: it died without a result
-    if ($res -eq 'RUNNING' -and -not $procs.Count -and -not (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) { $res = 'INTERRUPTED' }
+    if ($res -eq 'RUNNING' -and -not $procs.Count -and -not (Get-ScheduledTask -TaskName $bgName -ErrorAction SilentlyContinue)) { $res = 'INTERRUPTED' }
     [pscustomobject]@{ State = $st; Procs = $procs; Prog = $prog; Res = $res }
 }
 function Get-NextStep($i) {
     switch ($i.Res) {
         'RUNNING'   { 'Wait - Setup is working. Check again with: fu watch' }
         'STARTED'   { 'The background task is starting Setup - check again in a minute' }
-        'DONE'      { if ($i.State.Act -eq 'eKB') { 'Restart to finish (one restart, ~5 min): fu reboot' } else { 'Restart to finish (15-30 min of "Working on updates"): fu reboot' } }
+        'DONE'      { if ($i.State.Act -eq 'CU') { 'Restart to apply the cumulative update: fu reboot' + $(if ($i.State.ThenUpgrade) { ' - the enablement package then installs by itself' } else { ' - then fu upgrade' }) } elseif ($i.State.Act -eq 'eKB') { 'Restart to finish (one restart, ~5 min): fu reboot' } else { 'Restart to finish (15-30 min of "Working on updates"): fu reboot' } }
         'UPGRADED'  { "Done - now on $TargetName. Check the user's apps." }
         'FAILED'    { 'See why: fu errors' }
         'BLOCKED'   { 'Fix what blocked it, then: fu check' }
@@ -23392,13 +23415,127 @@ if ($Mode -eq 'Background') {
     Stop-Bg 'FAILED' 'Installation Assistant ended without staging the upgrade (no TPM 2.0 / Secure Boot? use -MediaPath with setup.exe) - fu errors' (Invoke-SetupDiag)
 }
 
+# ================================================================ cumulative update (3.6): background install + after-restart step
+# CuBackground: the newest Windows 11 cumulative update from Windows Update (online - ServerSelection 2, so WSUS / N-central
+# patch approval doesn't hold it back; only that one update is installed). Then DONE (restart needed), the after-restart
+# task when -ThenUpgrade was given, and the restart when -Reboot was given.
+if ($Mode -eq 'CuBackground') {
+    $c = Get-Content -LiteralPath $CuCfg -Raw | ConvertFrom-Json
+    if ($c.ResultShare) { $script:Share = "$($c.ResultShare)" }
+    $h = ConvertTo-Ordered (Read-State); $h.Res = 'RUNNING'; $h.Pct = 0; $h.Why = ''; $h.Activity = 'Searching Windows Update for the latest cumulative update'; Save-State $h
+    function Stop-Cu([string]$res, [string]$why) {
+        $h.Res = $res; $h.Why = $why; $h.Ended = (Get-Date).ToString('s'); $h.Minutes = [int]((Get-Date) - [datetime]$h.Started).TotalMinutes
+        if ($res -eq 'DONE') { $h.Pct = 100 }; Save-State $h; Log "$res - $why"; Add-History $res 'CU' $why
+        if ($res -eq 'DONE') {
+            if ($c.ThenUpgrade) {
+                try {
+                    $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SelfCopy`" -Mode AfterCu"
+                    $t = New-ScheduledTaskTrigger -AtStartup; $t.Delay = 'PT3M'
+                    $pr = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+                    $se = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+                    Register-ScheduledTask -TaskName $AfterCuTask -Action $a -Trigger $t -Principal $pr -Settings $se -Force -ErrorAction Stop | Out-Null
+                    Log "after the restart the enablement package installs by itself ($AfterCuTask)"
+                } catch { Log "couldn't register the after-restart step: $($_.Exception.Message) - run the upgrade after the restart" }
+            }
+            if ($c.Reboot) { Start-RebootWarned ([int]$c.RebootDelayMinutes) 'installing this month''s Windows update' }
+        }
+        try { Unregister-ScheduledTask -TaskName $CuTask -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+        exit 0
+    }
+    try {
+        $ses = New-Object -ComObject Microsoft.Update.Session; $ses.ClientApplicationID = 'Sigma Data Systems feature upgrade'
+        $srch = $ses.CreateUpdateSearcher(); $srch.ServerSelection = 2     # 2 = Windows Update online, not WSUS / N-central
+        Log 'searching Windows Update for the latest Windows 11 cumulative update (2-5 min)...'
+        $res = $srch.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+        $cus = @($res.Updates | Where-Object { "$($_.Title)" -match '(?i)cumulative update' -and "$($_.Title)" -match '(?i)windows 11' -and "$($_.Title)" -notmatch '(?i)\.net|preview|dynamic' } | Sort-Object { $_.LastDeploymentChangeTime } -Descending)
+    } catch { Stop-Cu 'FAILED' "Windows Update search failed: $($_.Exception.Message)" }
+    if (-not $cus.Count) {
+        $pol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -ErrorAction SilentlyContinue
+        $hint = if ($pol -and ([int]"0$($pol.DoNotConnectToWindowsUpdateInternetLocations)" -eq 1 -or [int]"0$($pol.DisableWindowsUpdateAccess)" -eq 1)) { ' - a policy blocks Windows Update (DoNotConnectToWindowsUpdateInternetLocations / DisableWindowsUpdateAccess); let N-central patching install this month''s update' } else { ' - let N-central patching install this month''s update, then Check again' }
+        Stop-Cu 'FAILED' ("Windows Update offered no Windows 11 cumulative update for build $script:BuildStr$hint")
+    }
+    $u = $cus[0]; $kb = @($u.KBArticleIDs) -join ','; if ($kb) { $kb = "KB$kb" }
+    $h.Update = "$($u.Title)"; $h.KB = $kb; $h.Activity = "Downloading $kb"; $h.Pct = 10; Save-State $h
+    Log "found: $($u.Title)"
+    try {
+        if (-not $u.EulaAccepted) { $u.AcceptEula() }
+        $col = New-Object -ComObject Microsoft.Update.UpdateColl; [void]$col.Add($u)
+        $dl = $ses.CreateUpdateDownloader(); $dl.Updates = $col; $t0 = Get-Date; $dr = $dl.Download()
+        Log ("downloaded (result {0}, {1:N0} min)" -f $dr.ResultCode, ((Get-Date) - $t0).TotalMinutes)
+        if ($dr.ResultCode -notin 2, 3) { Stop-Cu 'FAILED' ("Download of $kb failed (result $($dr.ResultCode), HResult 0x{0:X8})" -f ([int64]$dr.HResult -band 0xFFFFFFFFL)) }
+        $h.Activity = "Installing $kb"; $h.Pct = 50; Save-State $h
+        $ins = $ses.CreateUpdateInstaller(); $ins.Updates = $col; $t0 = Get-Date; $ir = $ins.Install()
+        $det = "result $($ir.ResultCode), HResult 0x{0:X8}, restart needed: $($ir.RebootRequired)" -f ([int64]$ir.HResult -band 0xFFFFFFFFL)
+        Log ("install: {0} ({1:N0} min)" -f $det, ((Get-Date) - $t0).TotalMinutes)
+        if ($ir.ResultCode -in 2, 3) { Stop-Cu 'DONE' ("Cumulative update $kb installed - restart needed$(if ($c.ThenUpgrade) { ', then the ' + $c.TargetName + ' enablement package installs by itself' })") }
+        Stop-Cu 'FAILED' "Install of $kb failed ($det)"
+    } catch { Stop-Cu 'FAILED' "Windows Update error with $kb : $($_.Exception.Message)" }
+}
+# AfterCu: startup task after the CU restart - checks the build, then runs the enablement package (-Mode Upgrade)
+if ($Mode -eq 'AfterCu') {
+    Start-Sleep -Seconds 30
+    try { Unregister-ScheduledTask -TaskName $AfterCuTask -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+    $c = $null; try { $c = Get-Content -LiteralPath $CuCfg -Raw | ConvertFrom-Json } catch { }
+    if ($c -and $c.ResultShare) { $script:Share = "$($c.ResultShare)" }
+    if ($Build -ge $TargetBuild) { Log "already on $TargetName ($script:BuildStr) - nothing to do"; exit 0 }
+    if ($Ubr -lt $EkbMinUbr) {
+        $h = ConvertTo-Ordered (Read-State); $h.Res = 'FAILED'; $h.Ended = (Get-Date).ToString('s'); $h.Why = "Still on build $script:BuildStr after the cumulative update restart (needs .$EkbMinUbr) - the update didn't apply; check Windows Update history"
+        Save-State $h; Log $h.Why; Add-History 'FAILED' 'CU' $h.Why; exit 0
+    }
+    Log "cumulative update applied (build $script:BuildStr) - installing the $TargetName enablement package"
+    $al = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$SelfCopy`"", '-Mode', 'Upgrade', '-NoHelper')
+    if ($c -and $c.Reboot) { $al += '-Reboot' }
+    $p = Start-NoPrompt "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" $al
+    if ($p) { $p.WaitForExit(3600000) | Out-Null; Log "enablement package step finished (exit $($p.ExitCode)) - fu status" } else { Log "couldn't start the enablement package step - run fu upgrade" }
+    exit 0
+}
+
 # ================================================================ Check / Upgrade: pre-flight
 Log ("{0} {1} {2} build {3} on {4}" -f $OsName, $Edition, $script:FromName, $script:BuildStr, $env:COMPUTERNAME)
 if ($IsServer) { Finish 'SERVER' 'None' 'Windows Server - feature upgrades are not done by this script' 0 }
 if ($Build -ge $TargetBuild) { Finish 'CURRENT' 'None' "Already on $TargetName or newer ($script:BuildStr)" 0 }
 # 24H2 / 25H2 / 26H2 share one servicing branch: anything on it below the target only needs the enablement package
 $Act = if ($Build -ge 26100 -and $Build -lt $TargetBuild) { 'eKB' } else { 'Full' }
-if ($Act -eq 'eKB' -and $Ubr -lt $EkbMinUbr) { Finish 'BLOCKED' 'eKB' "Build $script:BuildStr is missing the cumulative update the enablement package needs (.$EkbMinUbr or later) - install this month's update first" 13 }
+if ($Mode -ne 'CumulativeUpdate' -and $Act -eq 'eKB' -and $Ubr -lt $EkbMinUbr) {
+    $cuSt = Read-State   # 3.6: a cumulative update started by -Mode CumulativeUpdate is reported instead of plain BLOCKED
+    if ($cuSt -and "$($cuSt.Act)" -eq 'CU' -and "$($cuSt.Build)" -eq "$script:BuildStr") {
+        $cuRun = $null; try { $cuRun = Get-ScheduledTask -TaskName $CuTask -ErrorAction Stop } catch { }
+        if ("$($cuSt.Res)" -in 'RUNNING', 'STARTED' -and $cuRun -and "$($cuRun.State)" -in 'Running', 'Ready', 'Queued') { $script:Pct = $cuSt.Pct; Finish 'RUNNING' 'CU' ("Installing this month's cumulative update first" + $(if ("$($cuSt.Activity)") { ": $($cuSt.Activity)" } else { '' }) + ' - fu watch') 14 }
+        if ("$($cuSt.Res)" -eq 'DONE') { Finish 'DONE' 'CU' "$($cuSt.Why)" 0 }
+        if ("$($cuSt.Res)" -eq 'FAILED') { Finish 'BLOCKED' 'eKB' ("Build $script:BuildStr is missing the cumulative update the enablement package needs (.$EkbMinUbr or later) - the last automatic install failed: $($cuSt.Why)") 13 }
+    }
+    Finish 'BLOCKED' 'eKB' "Build $script:BuildStr is missing the cumulative update the enablement package needs (.$EkbMinUbr or later) - install this month's update first" 13
+}
+if ($Mode -eq 'CumulativeUpdate') {
+    if ($Act -ne 'eKB') { Finish 'BLOCKED' 'CU' "This PC ($($script:FromName)) needs a full upgrade, not the cumulative update - use Upgrade" 15 }
+    $cuRun = $null; try { $cuRun = Get-ScheduledTask -TaskName $CuTask -ErrorAction Stop } catch { }
+    if ($cuRun -and "$($cuRun.State)" -eq 'Running') { $cs = Read-State; $script:Pct = $cs.Pct; Finish 'RUNNING' 'CU' ("The cumulative update is already installing" + $(if ("$($cs.Activity)") { ": $($cs.Activity)" } else { '' }) + ' - fu watch') 14 }
+    if ($Ubr -ge $EkbMinUbr) {
+        if (-not $ThenUpgrade) { Finish 'READY' 'eKB' "Build $script:BuildStr already has the cumulative update the enablement package needs - run the upgrade" 0 }
+        Log "build $script:BuildStr already has the cumulative update level (.$EkbMinUbr+) - going straight to the enablement package"; $Mode = 'Upgrade'
+    } else {
+        $cuFree = [math]::Round(((Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($env:SystemDrive)'" -ErrorAction SilentlyContinue).FreeSpace) / 1GB, 1)
+        if ($cuFree -lt 8) { Finish 'BLOCKED' 'CU' "Only $cuFree GB free on $($env:SystemDrive) - the cumulative update needs about 8 GB (run Disk-Space-Cleanup first)" 11 }
+        $cuBat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cuBat -and $cuBat.BatteryStatus -eq 1 -and [int]$cuBat.EstimatedChargeRemaining -lt $MinBatteryPercent) { Finish 'BLOCKED' 'CU' "On battery at $($cuBat.EstimatedChargeRemaining)% - plug in (needs $MinBatteryPercent%+ or AC power)" 12 }
+        if (-not $SelfText) { Finish 'FAILED' 'CU' "Couldn't read this script's own text to run it in the background" 20 }
+        try { [IO.File]::WriteAllText($SelfCopy, $SelfText, (New-Object Text.UTF8Encoding($true))) } catch { Finish 'FAILED' 'CU' "Couldn't save the background copy to $SelfCopy : $($_.Exception.Message)" 20 }
+        ([ordered]@{ Reboot = [bool]$Reboot; RebootDelayMinutes = $RebootDelayMinutes; ThenUpgrade = [bool]$ThenUpgrade; TargetName = $TargetName; ResultShare = $script:Share } | ConvertTo-Json) | Set-Content -LiteralPath $CuCfg -Encoding UTF8
+        $state = [ordered]@{ Started = (Get-Date).ToString('s'); Act = 'CU'; From = $script:FromName; Build = $script:BuildStr; Source = 'Windows Update'; Res = 'STARTED'; Pct = 0; Why = ''; ThenUpgrade = [bool]$ThenUpgrade }
+        Save-State $state
+        try {
+            Unregister-ScheduledTask -TaskName $CuTask -Confirm:$false -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $AfterCuTask -Confirm:$false -ErrorAction SilentlyContinue
+            $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SelfCopy`" -Mode CuBackground"
+            $pr = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            $se = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 4) -StartWhenAvailable
+            Register-ScheduledTask -TaskName $CuTask -Action $a -Principal $pr -Settings $se -Force -ErrorAction Stop | Out-Null
+            Start-ScheduledTask -TaskName $CuTask -ErrorAction Stop
+        } catch { $state.Res = 'FAILED'; $state.Why = "Couldn't start the background task: $($_.Exception.Message)"; Save-State $state; Finish 'FAILED' 'CU' $state.Why 20 }
+        Log "cumulative update started in the background (scheduled task $CuTask) - fu watch"
+        Finish 'STARTED' 'CU' ("Installing the latest cumulative update from Windows Update (build $script:BuildStr needs .$EkbMinUbr+)" + $(if ($Reboot) { ', restarts when installed' } else { ', finishes at the next restart' }) + $(if ($ThenUpgrade) { ", then the $TargetName enablement package installs by itself" } else { '' })) 0
+    }
+}
 if ($Act -eq 'Full' -and $Build -lt 19041) { Finish 'BLOCKED' 'Full' "Windows 10 build $Build is too old for a direct upgrade - needs 19041 (2004) or newer" 10 }
 $why = @()
 
@@ -29329,8 +29466,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBWuhJdn1XGNPSl
-# iIAX7/+lEe1YBYrkzZoZlMp0KvEz+KCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD5z6JF5tTqfKRC
+# zPKR4FVAmJVfQfDTgI5EEq+A7AXLN6CCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -29467,33 +29604,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCDZ1wDXmWgv5VzfvJ/XcpfprPXE/Fy9vQuLoJGqAWkBSDANBgkqhkiG9w0BAQEF
-# AASCAgCPKd7rdavnelLisw+5QUlGFemh7R+21iVYWyQcdjpvQbWoSeuHltX5pLZl
-# QbXuLhxlL3XgaqqRUJ8qCwuLgeaBhG31YFh8RfcBZNmfFZIjU5ESAdPXeeZ2Jywf
-# fFLz26DFZGu2GmvMRqoIGoBtcVTquiT9dyED5gKxRM8MVtbWYc2fTN6+K1l6BnBV
-# sRdvnG4NQIL3FbqAGYaTSE11W1qqCmdHq7l0Fn2eiMiG8WZeFeuMgzOCB5+63QRx
-# UDtTKm9xoTi0dsW338zRaTAQ8JNz+Xuy/ebyAenVxof6GLeFovfudFueIkwwdUdA
-# DU5Ce0xW8JGfQxFNkyWTHQq5L/Y01PmcwO9XpoO/MrHNT58NO6YCpW6DsHoSbwPi
-# nJj5xtoBVG2B9Fg/BGH3Y51Nt10dcRAnhWHYGsPHFFFCqFdbpsnHaxvwDYcGBWyw
-# XPryvGYqdwCEMwNGdablNMFNCsPeDpFzj7sJYqBOnAAAtYxmMH9/mQEg2fGHUGtc
-# CDfS72ClMqeCqrHUNlHfRMYzZ2uLuwgEfWls1tLV7SqIQc3/O8UvLO9kIssoWIe8
-# pI7OqFf/qCEtBR8r9x9QDwHRZgq3kR9ssl+4xj/UDXENfGCx/TveBjDcIROUjT0G
-# ovZHLXvy9K408DM8Wb1K1OBn+iUqajKFGCHGUB61Qu4QrTyNFKGCAyYwggMiBgkq
+# BCAbcwHyZaf91MX3av1o4OcNg16FuqUeXzmi0WgSybBzxDANBgkqhkiG9w0BAQEF
+# AASCAgAbCFSnNp+Td6y+ts0DxvbsGt8XCMq+Jj2iPBPYHadixrf+ZA2jMYQTGx1C
+# zTSBs4YPvKrbDcP3ZyrWNp0IYbZ5yI7h2KmdH5vqJaoi/2ePMUqyx8lsPql3LfL2
+# obeKq/+OopDG/CRAhXnhBeBRdNER7Xv0IlkPdP/GRW6yA5Ip9qgQzh59E2NE9Ahq
+# xWMdRrUEa4pJuuf0jiXF4lxLjeGqKqqQ6zNEMg1Mm3WsZs9wATQ0rO+Avkk47qo4
+# ycnZQ2P5FM9/xqeBtedlLTCnKh3s4c8iydhh6IxZ4lrVn6EXIflWA6PlG7XsN/Sj
+# kuYwbFoEZVbzqwsSMSIE/4RVjap3qovmHzN799qmLJhSJ6/Jm2K90PkmcE65fzbd
+# ODra9CodNrDMT/ZC2zBsb3e9n6d8vHGUmrF8TYEAHV2qorNtEV9c0nJSiSJMHSk9
+# aeKf87tTwfpmzkwGk3Q/cPCZF/HXGaoLDscDolX6n3Eoz16rphoB6ZD0Yhduq8AJ
+# FtCYwv8K2ZnZS+wwIfh9+5RurDkPoB+eV57Jqfad3n+DVu1ebD1nS3e/huqxZBDR
+# RHMPgBcK7EvHNPoFVRu13/jP49prjqz44ljeu6BXqlMGul6EeomQoyCKUOMVsvmQ
+# yMA+4nClwcE+GNluF2qdNDQmB+TvuO8AuujgFgfdqipDhOyai6GCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMjIyMjAyMTBaMC8GCSqGSIb3DQEJBDEiBCCSpMBI
-# 6Cslj1pOYvR+lEl+EPtebLiiAzrUuFaHxGF2uzANBgkqhkiG9w0BAQEFAASCAgA8
-# gPkI7bf238UsCx8R2N4AO60hw9e048wj2nLIVuPUmhGNojHVjmJJKNfnp7mvhaCU
-# rdaCI+zAfI5AL50DW3IsS3GG42DKN2RaBUpFGt9mumeuqcWxQxHx4tthkv8JV4Xo
-# qLV+evZveUGi6xnwgRSOaxpOld5W+pmH85kFNajx0ijdHTLMHcLfEGC5mjA0sn4F
-# Z+upkcHekWdZuAkJv0Ab+XnpcykSV0o5nHTNxL9bRCgsWbhiMsmap+Xn6A9iGtyJ
-# yMOIlOzxcYrP6NF3/e6ghipV3x/jdccMLHSlOWDSsgXw6SDjNgAYa32IE5HBD6uq
-# yKmJV3m8gXJ2uJ66cCmO0SNOGiGpZbefatwbDzBhwhHNyuXqM69VzM58vvW/4bKS
-# 9TVuvKrifM2KL7srGFpH1gAiIYBITqiB5IX+efQyfRC33CsV3NfnlikLnwuGkRiz
-# mEt1H/fpEbNGOpWHbG/h7A3ifC+4+ZzlnwRuyZhJB7uDXXSCuXHDqwAIShDV163D
-# dlz4Rf4UYMh7s93zymS6fYJRKnZ+pWNe4RRZiXUnI8SKlPiPrZyXrYycR2edbP/I
-# xs1nDoAbnaZpswSJohdtgZc7zpYPsRPdSEkKMfYrNXRKsXkx4KpRyUAjzLAn8FaL
-# O4aXE/hf5dgvVDHKk4FvkOszU5VvW4rT9zjVBMSm0g==
+# CSqGSIb3DQEJBTEPFw0yNjEyMjMxNzAyMTVaMC8GCSqGSIb3DQEJBDEiBCAk/ETM
+# FLSSvQuZ19cai71zNXLFPHIrAQZJTuoCCmhx/zANBgkqhkiG9w0BAQEFAASCAgBF
+# MgafcZ8C//1ZbqjeLVwOTTaV/qTz8zaLDFagItPig9ARpNDZ3+VGTiN9Q9l83gvg
+# 3DkVk9JZahAuFpvzpVxXSf2dLm9q4mfb1vs0ESSNeP7AIf0Nrv2QQlgHhnBZfxu2
+# sBXFp/BUjoasmfIJYVZZULINQqM2KDZa6ezRE4DXR1NQDkWPW09DQlu8uQf2hhz3
+# fkRuL4nuSmZ7biqLXwUMT81EJTeofW+8KxSFzZRcyXRVkmqxVCC6P4a/jymydWd/
+# u4RneqmiErVaOebTC6+HiR5WjSt/iWEDkafzW+PIAFK75FF7hxNdgL04W0lcFP3J
+# hf5VNdI3I7wkHAdrc6ypTR39aWMlnZJEx7TPhdQ/JXzAqnbXpB6wQTVCvEGkV5Jn
+# N+iaCkk4uR447ZJ1ZVhqEjpcr3W8dVMKW/Ul3MYO3KiUzibTS3YNPmut0Y0FgAZo
+# FDI3tO+jVqcWu72gfvXv+55uMcyO8dxtbYbb3+n5D2MQJ2XxYtZETyw5meg3DEdq
+# 1C2M8KGDwYInmP0l9Iq11D0uBm+NDDGASDvq+Tb71PhJCBuXl0GgaNcoV+Ho183g
+# 2IoI9X3dKd063Etb+bLBSdRyLpk6Gca88f0iM0+JymlPVGs0LgzpUsYq3DvN82bi
+# 2Emds6qQJiDQkOK5TfmQDLVWq5JweX72VUrpV88uDg==
 # SIG # End signature block
