@@ -29702,12 +29702,12 @@ $Script:Payloads['Get-SDSISyslogSummary'] = @'
 
 .NOTES
     Script : Get-SDSISyslogSummary.ps1
-    Version: 2026.12.31.4
+    Version: 2026.12.31.5
     Author : Sigma Data Systems Inc.
     Status : new - read-only
 #>
 [CmdletBinding()] param([int]$Hours = 24, [string]$LogDir = '', [string]$Filter = 'SyslogCatchAll*.txt', [int]$Top = 25)
-$ScriptVersion = '2026.12.31.4'
+$ScriptVersion = '2026.12.31.5'
 $now = Get-Date; $since = $now.AddHours(-[math]::Max(1, $Hours))
 
 # ---- where the logs are
@@ -29733,7 +29733,7 @@ $rxVpn = '(?i)(ipsec|\bike\b|isakmp|phase ?[12]|\besp\b|ssl.?vpn|vpn tunnel|tunn
 $rxNoise = '(?i)(accessed unifi|logged in|log(ged)? out|sign(ed)?.?in|roam(ed|ing)|client (connected|disconnected)|wifi client|guest (authorized|connected))'
 $sevWord = @{ emerg = 0; emergency = 0; alert = 1; crit = 2; critical = 2; err = 3; error = 3; warn = 4; warning = 4; notice = 5; info = 6; debug = 7 }
 
-$count = @{ storage = 0; device = 0; port = 0; vpn = 0; severe = 0 }; $perHost = @{}; $lines = 0; $skipped = 0; $kept = New-Object System.Collections.Generic.List[object]
+$count = @{ storage = 0; device = 0; port = 0; vpn = 0; severe = 0 }; $perHost = @{}; $lines = 0; $skipped = 0; $uq = @{}   # one entry per sender + group + message: newest / first time and count (a noisy device can't push rare events out)
 $first = $null; $last = $null
 
 foreach ($f in $files) {
@@ -29786,16 +29786,14 @@ foreach ($f in $files) {
             if (-not $when) { $when = $f.LastWriteTime }
             if (-not $first -or $when -lt $first) { $first = $when }; if (-not $last -or $when -gt $last) { $last = $when }
             $t = ($text -replace '\s+', ' ').Trim(); if ($t.Length -gt 200) { $t = $t.Substring(0, 200) + '...' }
-            $kept.Add([pscustomobject]@{ When = $when; Host = $hst; Group = $grp; Sev = $sev; Cat = $cat; Text = $t })
-            if ($kept.Count -gt 2000) { $kept.RemoveRange(0, 1000) }   # keep the newest only
+            $key = "$hst|$grp|$t"; $u = $uq[$key]
+            if ($u) { $u.N++; if ($when -gt $u.When) { $u.When = $when }; if ($when -lt $u.First) { $u.First = $when }; if ($sev -lt $u.Sev) { $u.Sev = $sev } }
+            elseif ($uq.Count -lt 20000) { $uq[$key] = [pscustomobject]@{ When = $when; First = $when; Host = $hst; Group = $grp; Sev = $sev; Cat = $cat; Text = $t; N = 1 } }
         }
     } catch { Write-Verbose "$($f.FullName): $($_.Exception.Message)" } finally { if ($sr) { $sr.Close() } }
 }
 
-$events = @($kept | Sort-Object When -Descending)
-# repeats collapsed: one row per sender + group + message, newest time, first time and count
-$uniq = @(foreach ($g in @($events | Group-Object { "$($_.Host)|$($_.Group)|$($_.Text)" })) { $e0 = $g.Group[0]; [pscustomobject]@{ When = $e0.When; First = $g.Group[-1].When; Host = $e0.Host; Group = $e0.Group; Sev = $e0.Sev; Cat = $e0.Cat; Text = $e0.Text; N = $g.Count } })
-$uniq = @($uniq | Sort-Object When -Descending)
+$uniq = @($uq.Values | Sort-Object When -Descending)   # repeats already collapsed: newest time, first time and count per sender + group + message
 $sevName = @('Emergency', 'Alert', 'Critical', 'Error', 'Warning', 'Notice', 'Info', 'Debug')
 $order = @{ storage = 0; device = 1; port = 2; severe = 3; vpn = 4 }
 
@@ -29901,8 +29899,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC7YSrLuSF1UJZy
-# Xt/qLshxpqPASJOfk39LQ8gBntmz7aCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDsTHAukW3w72NQ
+# L3Q+iaGbCk6ZeWX3b6oveyLmsoGT5qCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -30039,33 +30037,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCD+Ljb75I64175moanEupWR4RUJ8KfefUM6Sg2EVl+niTANBgkqhkiG9w0BAQEF
-# AASCAgBSi3/95TcGphAYCI91IjIIdQCzQ5cj3jr+14oQsMWJGi6hntj+eIvBgvtL
-# cOCe6RvZmSANzt3FJ2oFyI3UvXv/R4wnIQA63v1bUxlySZWR3KIzFKINpWwHDHwC
-# NR2IlcOFjktroMhtAqb40Sap6VuDGZeQLrrouVlc90bSr/Xkn/GoYhnxF1NimK5h
-# 1sPqoZALziBu0DoYyse+Unl+GiF1rPhUuvR+1Ghj3zMUKRXI0cJQgOkvRSGEMgLx
-# oZES4xl445SzZXlN2eKZ0QKPnIWuE/0vvaSvwuy6pmkSb1Sp045gj9+IBqGloWb0
-# +f9at9jwPr0JbsJ1mA2uCicM2/b1Dz5tq4+NYrvqaRjQ8v7LZU4iZe3OlRqqO4o3
-# dzDNID2k76YgEI+8PqBvqlPUaCEc0piss7Sg9mwrv3f9DlgcDJ9xPAw/ltBThbMy
-# PLj4X03+WW2naOFOv2AEm5DSPtpnAHfX4a8Aol3b46VRYUPWqub4lAGPRiVYibwS
-# /paWp/afMXgvPVRPyMtncPr6qT0GDRGKKsi7Rie+Fz0kDAYFU/ylzM/67LN3+ET1
-# FFtSP5/xGC3lb+bKtn5OPoVyeY0ysldrEIRyDHBa4W7Low+UaugoBgNX2oUqrLvs
-# nWvs2GU0Rloh6HMtm/W4/XkaTDnwVmJtha5hhO1HR02OAc45vaGCAyYwggMiBgkq
+# BCCNu+jRBg+0HZYt/6wAiNgJPWlvtcz/PWx9mMZ0DmBATDANBgkqhkiG9w0BAQEF
+# AASCAgAQ5UTYkm77wVx6S0finhejBnjCl+VwaT4p/2lwo7ioVc4gK05zbFTnjuAG
+# tDYj2DjkTecVkLfFY6hPiAYkRtmkc20P2q0QUvOGig83yBKBMDWXZRSBag8NPF56
+# gTMW/fYTSPUU+PItYfi0ICRghd8L7+WtzEbAYmOgVTBh33VHrHiXREw2hzLY4ZEl
+# BED0dBLtUVUVaFhLq75ImzvSG6VcvKgK2+W6xJf3PBqfOvzvii0zqtMLtVuHvE0I
+# p68SWU4TrY5Zve4tsGF3eDLF/IC3Jlo1CBqcaN7PK4wFvlFteZYH4c/FTS1ltqoY
+# ppfxvHNB3AN9mLiMXZ9zuSSu/lGagr9YzvhkPLrX4On52Y0WWZ8rJ1jBjNivbAp0
+# oYnVvMn89LWjhJS2rMJE14IAgUFBIqu7ZJV8KSSXqfamsFuHxjpfBWN2qXwxSVC5
+# HZm80R/unVPGkHTJOT2I71tmCKmF0ATOt6Xbd0G9vKqVonOqzhlNI18upjARA9Dl
+# tx6vwHeJkSl+jGi6QhgKDYQvn09d/+EPKenSeoFl4jvdkQhLBrX56aY4Q+5dCgDD
+# 9WSmK0qRXyMnGYMcG6CTVYySvMs+wM9BurMIkQ2O+KUR89jhYXeRDX2Iw2tr3q8g
+# mthirtvp1wIjCAJdn7wpy7YqujtFBRE4jr71mx5zgw4B2ynMtaGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMzExNjMyMTFaMC8GCSqGSIb3DQEJBDEiBCDLPBTv
-# UodUZO7yadbTn/jmaFpJAJj/0myf2ja/D8ErvjANBgkqhkiG9w0BAQEFAASCAgB9
-# SXhe0MXsMjTde/1EUp4S31U5nxNA7XwDD6vfZKbfsWVaZuQT610ELoXYuAt4m86C
-# 1iVPsG/+JdAWPELkwqPUFInnrJHvJUQCA59GgxH24+W5IpuvdheAF6jV62ZGOsTw
-# 9CSepDEBiKTVHdognyv+IEObhZajzSjfMtmK1fGR+CEgz51QLZ4k+LmMEwnNVvuX
-# 6qD63vaKv1hsehJrIL/FFabBe6CWkkzTPmHEZO8GEy7+hInUIDeZi9NTHPVacWyi
-# p2/vTb2jeDMS/ZvezCcQQUCmaBB7PGCh4Ft7wgcj9U/TgsDW2FHTUCZV/FMxl1RF
-# bILIWa1/nXDZab2Iem+cYTFbplE+C/sVabRezrpE53r+6/Ikw4GYz5svkl8HVkFF
-# nhIax6q9cFgMQhXGQERxy90ZDL86Cw5Wzm+ulbjp06ITPjMgxM8yE6ujFnF+QIOl
-# D0pzvDYbU5nUG9u0oRqbflE/xdwKhPf/VlXoqQbFmElQ2A7oczPkf5Z/bziI3ylO
-# URzJpi4tmSnAck1h0wELFvoLgWCx9tJkYvsHIGBEb23DQUIvCVqIw5sFfzsF085x
-# ipeBgDc3JwXNZBXELaBpl8HK5P1O2HPb8iQaI5Zw7n6/9Ct4pWU+pZs8dYxPSUSO
-# I6fuSBpJkww61eWpaWu33YA44o4LxGizEaKdr3qZsg==
+# CSqGSIb3DQEJBTEPFw0yNjEyMzExNzAyMTNaMC8GCSqGSIb3DQEJBDEiBCAZ+7A8
+# 4ooxxLReE905EF8ZbjLJcF0wIhrsHqkkbXhQ8DANBgkqhkiG9w0BAQEFAASCAgAk
+# nr1cw10O6FkZoHWMIXaY1+jG5SCZVAuJqtJl8WtZ7P+CgG5uBR33jbFnQuvuzNIk
+# 4d9UUtCAKVa9Jm07z048LcXsrNbigoTjOadKjfuUMUFKah0e3dQdC49URG2t8dm7
+# HmC5uwYQ3nCizTtv484LDwT8cpKp9+Ro+fzDjLapLHliyJ2ejHrSI7xfEQnb6xj5
+# 85TVqJmjIRzZdpf6MaAnHj2R4ucf5uaxYLhcirZK9pOvCUHDVrzyoJxFCmouZ5wT
+# 9KqtUc91MGAyjxuNxi8eNfv98ws/dm000Sviwr9DbRkBMu6dmOiM+5ZRV8iHmcfh
+# znv9uIdCv15fcoR9v1O9XLunf7i0V7LlL1OBg7bxCqjXZpWdMqB6i/P/OoO/XA22
+# 9aCJjjz3k2laIzC7ffCU6VEkFtHSMXjnbM4aSj5cX+7YLwW3B14IqoqGRKMGZS9D
+# hTdcN//RaApdFgilCe/Z/EMbQ+0RYf2NAgOGMAruDPUvrLQxd2FVMjzQ9quucwt0
+# kEDa2G3A7WyUT8FXm/NvQSCo/5oC+BSOg9/CDR6iXzp0SwA07eONllslkl43+tLi
+# f4cMXQbHUsX9XCyi12PZsenF8lm6GchdoGVEfPw+ShLorADbMjabmiM1IgzAkO37
+# Z2wheYTjCOPHdwRaEmGHAxDuJnlHdTUgqE9U3tw+5A==
 # SIG # End signature block
