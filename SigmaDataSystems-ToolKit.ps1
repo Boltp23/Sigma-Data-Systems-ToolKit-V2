@@ -33,6 +33,8 @@
     report to C:\temp\SelfTest. Add -IncludeSlow and/or -IncludeDownloads for full coverage.
 
 .NOTES
+    v2.0.14 - Windows Update page stuck on old updates (Repair-SDSIWindowsUpdatePage): read-only check that asks Windows
+             Update what is really missing, plus [!] refresh / cache reset. Never installs unapproved updates unless told to.
     v2.0.11 - Process memory watchdog (Watch-ProcessMemory): warns the user, then ends one runaway process
              (default Acrobat, warn 3 GB / end 5 GB private memory) before it exhausts an RDS server's commit;
              check now, install as a SYSTEM task every minute, status, uninstall; CSV + Application event log.
@@ -93,7 +95,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Script:ToolkitVersion = '2.0.13'
+$Script:ToolkitVersion = '2.0.14'
 $Script:Auto = [bool]$SelfTest
 $Script:LastToolExit = $null
 $Script:OutRoot  = $OutputRoot
@@ -460,6 +462,25 @@ function Invoke-WUReset {
     Invoke-Tool 'Fix-WindowsUpdate-RMM' ([ordered]@{ NoRestart = $true; LogPath = $log }) | Out-Null
     Invoke-WUBackupCleanupPrompt
     if (Read-YesNo 'A restart is recommended. Restart NOW?' $false) { Restart-Computer -Force }
+}
+
+function Invoke-WUPageCheck {
+    Write-Title 'Windows Update page stuck on old updates - check (read-only)'
+    Write-Host '  Asks Windows Update directly what this machine still needs, and compares it with the policy, services,'
+    Write-Host '  last scan, installed updates and antivirus. Says whether the page is just old or updates are really missing.'
+    Invoke-Tool 'Repair-SDSIWindowsUpdatePage' ([ordered]@{ Mode = 'Check'; OutputPath = (Get-OutDir 'WindowsUpdate') }) | Out-Null
+}
+
+function Invoke-WUPageRepair {
+    Write-Title '[!] Windows Update page stuck on old updates - refresh / fix'
+    Write-Host '  Refresh = close Settings and start a new scan so the page redraws. Try this first.'
+    Write-Host '  Fix     = also rename the Windows Update cache (nothing deleted). Use it when Refresh was not enough.'
+    Write-Host '  The scan only starts when nothing is outstanding, so it cannot install unapproved updates. Never restarts.' -ForegroundColor DarkGray
+    $m = "$(Read-Default 'Mode (Refresh / Fix)' 'Refresh')"
+    if ($m -notmatch '^(?i)(refresh|fix)$') { Write-Host '  Pick Refresh or Fix.' -ForegroundColor Yellow; return }
+    $what = if ($m -match '^(?i)fix$') { 'Reset the Windows Update cache (renamed, not deleted) and start a new scan.' } else { 'Close Settings and start a new Windows Update scan.' }
+    if (-not (Confirm-Change $what)) { return }
+    Invoke-Tool 'Repair-SDSIWindowsUpdatePage' ([ordered]@{ Mode = $m; OutputPath = (Get-OutDir 'WindowsUpdate') }) | Out-Null
 }
 
 function Invoke-WURepairServer {
@@ -4318,6 +4339,8 @@ $Script:Menu = @(
     @{               Text = '[!] Enable crash dumps (Automatic memory dump)';                                Action = { Invoke-EnableCrashDump } }
     @{ Section = 'WINDOWS UPDATE / UPGRADE / REPAIR' }
     @{ Test='slow'; Text = 'Windows Update - list available updates + history (optional install)';        Action = { Invoke-WindowsUpdateList } }
+    @{ Test='slow'; Text = 'Windows Update page stuck on old updates - check (read-only)';                Action = { Invoke-WUPageCheck } }
+    @{               Text = '[!] Windows Update page stuck on old updates - refresh / fix';                  Action = { Invoke-WUPageRepair } }
     @{               Text = '[!] Reset Windows Update components (Windows 10/11)';                           Action = { Invoke-WUReset } }
     @{               Text = '[!] Repair Windows Update (Windows Server 2016+)';                              Action = { Invoke-WURepairServer } }
     @{               Text = '[!] System file repair (DISM RestoreHealth + SFC)';                             Action = { Invoke-SfcDism } }
@@ -29404,6 +29427,222 @@ try {
     exit 1
 }
 '@
+# ======================= Repair-SDSIWindowsUpdatePage.ps1 =======================
+$Script:Payloads['Repair-SDSIWindowsUpdatePage'] = @'
+<#
+.SYNOPSIS
+    Windows Update page in Settings stuck on old updates ("Updates in progress", "Pending download", an old
+    "Last checked" date): shows whether the updates are really missing, and clears the page when they are not.
+
+.DESCRIPTION
+    Prepared by Sigma Data Systems Inc.  Universal - no client data.
+
+    On PCs patched by an RMM, automatic updates are normally switched off by policy (NoAutoUpdate = 1). Windows then
+    stops refreshing the Settings page, so it can show months-old updates that were installed long ago.
+
+    -Mode Check    (default) Read-only. Asks the Windows Update service directly what this machine still needs and
+                   compares that with the policy, services, last successful scan, installed updates, .NET runtimes,
+                   disk space, pending reboot and antivirus. Ends with a verdict and the next step.
+    -Mode Refresh  Closes Settings and starts a new Windows Update scan so the page redraws. Try this first.
+    -Mode Fix      Renames the Windows Update cache (SoftwareDistribution, and the page's own UpdateStore when it is not
+                   locked), restarts the services, then does the same as Refresh. Nothing is deleted.
+
+    Safety: a scan started from the page can also INSTALL what it finds, outside the RMM's approvals. Refresh and Fix
+    therefore start it only when nothing is outstanding, unless -AllowInstall is given. Fix refuses to run while a
+    restart is pending. The script never restarts the machine and never changes the update policy.
+
+.PARAMETER StaleDays     Days without a successful scan before it is called stale (default 14).
+.PARAMETER WaitSeconds   How long Refresh / Fix wait after starting the scan (default 90).
+.PARAMETER AllowInstall  Start the scan even when updates are outstanding (Windows may install them).
+.PARAMETER OutputPath    Folder for the report (default C:\temp\WindowsUpdate).
+
+.EXAMPLE
+    .\Repair-SDSIWindowsUpdatePage.ps1
+.EXAMPLE
+    .\Repair-SDSIWindowsUpdatePage.ps1 -Mode Refresh
+.EXAMPLE
+    .\Repair-SDSIWindowsUpdatePage.ps1 -Mode Fix
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('Check', 'Refresh', 'Fix')][string]$Mode = 'Check',
+    [int]$StaleDays = 14,
+    [int]$WaitSeconds = 90,
+    [switch]$AllowInstall,
+    [string]$OutputPath = 'C:\temp\WindowsUpdate'
+)
+$ErrorActionPreference = 'Continue'
+$Version = '2026.12.31.1'
+$Report = New-Object System.Collections.Generic.List[string]
+function Say([string]$Text, [string]$Color = 'Gray') { $Report.Add($Text); Write-Host $Text -ForegroundColor $Color }
+function Head([string]$Text) { Say ''; Say "--- $Text ---" 'Yellow' }
+
+function Test-Elevated { ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+function Get-LastScan {   # last successful Windows Update scan, local time ($null = unknown)
+    try { $d = (New-Object -ComObject Microsoft.Update.AutoUpdate).Results.LastSearchSuccessDate; if ($d -and ([datetime]$d).Year -gt 2000) { return [DateTime]::SpecifyKind([datetime]$d, 'Utc').ToLocalTime() } } catch { }
+    return $null
+}
+function Get-Outstanding {   # what the update service says this machine still needs; installs nothing
+    $r = [pscustomobject]@{ Ok = $false; Titles = @(); Error = '' }
+    try {
+        $found = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0').Updates
+        $r.Titles = @($found | ForEach-Object { "$($_.Title)" }); $r.Ok = $true
+    } catch {
+        $x = $_.Exception; while ($x.InnerException) { $x = $x.InnerException }
+        $r.Error = ('0x{0:X8} {1}' -f $x.HResult, $x.Message).Trim()
+    }
+    return $r
+}
+function Test-RestartPending {
+    (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or
+    (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')
+}
+function Show-Outstanding($Result) {
+    if (-not $Result.Ok) { Say "  The scan failed: $($Result.Error)" 'Red' }
+    elseif ($Result.Titles.Count -eq 0) { Say '  Nothing outstanding (0 updates).' 'Green' }
+    else { Say "  $($Result.Titles.Count) outstanding:" 'Yellow'; foreach ($t in $Result.Titles) { Say "    $t" } }
+}
+function Save-Report {
+    try {
+        if (-not (Test-Path -LiteralPath $OutputPath)) { New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null }
+        $f = Join-Path $OutputPath ("WU-Page_{0}_{1}.txt" -f $Mode, (Get-Date -Format 'yyyyMMdd_HHmmss'))
+        [IO.File]::WriteAllLines($f, $Report.ToArray()); Write-Host "`nReport: $f" -ForegroundColor DarkGray
+    } catch { Write-Host "Couldn't save the report: $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+
+function Invoke-Check {
+    $lastScan = Get-LastScan      # read BEFORE our own scan below
+    $os = Get-CimInstance Win32_OperatingSystem
+    $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+    Head 'Machine'
+    Say ("  {0} {1} (build {2}.{3})" -f $os.Caption, $cv.DisplayVersion, $cv.CurrentBuild, $cv.UBR)
+    Say ("  Last restart:         {0:yyyy-MM-dd HH:mm}" -f $os.LastBootUpTime)
+    $drive = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
+    $freeGB = [math]::Round($drive.FreeSpace / 1GB, 1)
+    Say "  Free on $($env:SystemDrive)            $freeGB GB" $(if ($freeGB -lt 15) { 'Yellow' } else { 'Gray' })
+    $pending = Test-RestartPending
+    Say "  Restart pending:      $(if ($pending) { 'YES' } else { 'no' })" $(if ($pending) { 'Yellow' } else { 'Gray' })
+
+    Head 'Windows Update services'
+    $disabled = @()
+    foreach ($s in @(Get-Service wuauserv, bits, UsoSvc, CryptSvc -ErrorAction SilentlyContinue)) {
+        Say ("  {0,-10} {1,-8} {2}" -f $s.Name, $s.Status, $s.StartType) $(if ("$($s.StartType)" -eq 'Disabled') { 'Red' } else { 'Gray' })
+        if ("$($s.StartType)" -eq 'Disabled') { $disabled += $s.Name }
+    }
+
+    Head 'Update policy'
+    $wu = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -ErrorAction SilentlyContinue
+    $au = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue
+    $autoOff = ($au.NoAutoUpdate -eq 1)
+    $wsus = if ($au.UseWUServer -eq 1) { "$($wu.WUServer)" } else { '' }
+    $blocked = ($wu.SetDisableUXWUAccess -eq 1) -or ($wu.DisableWindowsUpdateAccess -eq 1)
+    Say "  Automatic updates:    $(if ($autoOff) { 'OFF by policy (normal when an RMM patches the machine) - the page only refreshes when someone checks' } else { 'not switched off by policy' })"
+    Say "  Update server:        $(if ($wsus) { $wsus } else { 'Microsoft (no WSUS policy)' })"
+    Say "  Page access:          $(if ($blocked) { 'BLOCKED by policy - users cannot check for updates' } else { 'allowed' })"
+
+    Head 'Last successful scan'
+    $age = if ($lastScan) { [int][math]::Floor(((Get-Date) - $lastScan).TotalDays) } else { $null }
+    if ($lastScan) { Say ("  {0:yyyy-MM-dd HH:mm} ({1} day(s) ago). The date on the page itself can be older." -f $lastScan, $age) $(if ($age -gt $StaleDays) { 'Yellow' } else { 'Gray' }) } else { Say '  Not recorded.' }
+
+    Head 'What Windows Update says is really missing (this can take a few minutes)'
+    $o = Get-Outstanding
+    Show-Outstanding $o
+
+    Head 'Latest installed updates'
+    $fix = @(Get-HotFix -ErrorAction SilentlyContinue | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 5)
+    if ($fix.Count) { foreach ($h in $fix) { Say ("  {0:yyyy-MM-dd}  {1,-11} {2}" -f $h.InstalledOn, $h.HotFixID, $h.Description) } } else { Say '  None listed.' }
+
+    Head '.NET runtimes (their updates are not in the list above)'
+    $net = @(Get-ChildItem "$env:ProgramFiles\dotnet\shared\Microsoft.NETCore.App" -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    if ($net.Count) { Say "  $($net -join ', ')" } else { Say '  None installed.' }
+
+    Head 'Antivirus'
+    $av = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue)
+    $otherOn = $false; $defOn = $false
+    foreach ($a in $av) {
+        $on = ((([int]$a.productState) -shr 12) -band 0xF) -eq 1
+        if ("$($a.displayName)" -match 'Defender') { if ($on) { $defOn = $true } } elseif ($on) { $otherOn = $true }
+        Say ("  {0,-28} {1}" -f $a.displayName, $(if ($on) { 'on' } else { 'off' }))
+    }
+    if (-not $av.Count) { Say '  Not reported (Windows Server does not list it here) - check the antivirus console.' }
+    elseif (-not $otherOn -and -not $defOn) { Say '  NO ACTIVE ANTIVIRUS reported - look at this first.' 'Red' }
+    if ($otherOn -and -not $defOn) { Say '  Defender is off because another antivirus is active: a pending Defender definition update can be ignored.' }
+
+    Head 'VERDICT'
+    if ($disabled.Count) { Say "  PROBLEM: disabled service(s): $($disabled -join ', '). Updates cannot work until they are enabled." 'Red' }
+    if (-not $o.Ok) {
+        Say '  PROBLEM: Windows Update itself is failing, not just the page. Look up the error code above; use the ToolKit''s Windows Update reset / repair.' 'Red'
+    } elseif ($o.Titles.Count) {
+        Say '  REAL UPDATES OUTSTANDING: the page is not just old. Approve / install them through the patch tool first.' 'Yellow'
+    } else {
+        Say '  UP TO DATE: Windows Update has nothing to install. Old updates still shown on the page are left over from an earlier scan.' 'Green'
+        if ($pending) { Say '  Next: restart the machine, then look at the page again.' }
+        else { Say '  Next, if the page still shows them: -Mode Refresh. If that does not clear it: -Mode Fix, restart, -Mode Refresh.' }
+    }
+}
+
+function Start-PageScan {   # $true = scan started
+    Head 'Refresh the page'
+    $o = Get-Outstanding
+    Show-Outstanding $o
+    if ((-not $o.Ok -or $o.Titles.Count) -and -not $AllowInstall) {
+        Say '  Scan NOT started: Windows could install updates that were not approved in the patch tool.' 'Yellow'
+        Say '  Install them through the patch tool first, or add -AllowInstall to accept that.' 'Yellow'
+        return $false
+    }
+    $uso = Join-Path $env:SystemRoot 'System32\UsoClient.exe'
+    if (-not (Test-Path -LiteralPath $uso)) { Say '  UsoClient.exe is not on this version of Windows - click Check for updates on the page instead.' 'Yellow'; return $false }
+    Stop-Process -Name SystemSettings -Force -ErrorAction SilentlyContinue
+    & $uso StartInteractiveScan | Out-Null
+    Say "  Scan started - waiting $WaitSeconds seconds..."
+    Start-Sleep -Seconds $WaitSeconds
+    Say '  Done. Open Settings > Windows Update: Last checked should show today and the old list should be gone.' 'Green'
+    return $true
+}
+
+function Rename-WithStamp([string]$Path) {   # $true = renamed
+    if (-not (Test-Path -LiteralPath $Path)) { Say "  $Path is not there - skipped."; return $false }
+    $new = "$(Split-Path $Path -Leaf).$(Get-Date -Format 'yyyyMMddHHmmss')"
+    try { Rename-Item -LiteralPath $Path -NewName $new -ErrorAction Stop; Say "  Renamed $Path -> $new" 'Green'; return $true }
+    catch { Say "  Could not rename $Path : $($_.Exception.Message)" 'Yellow'; return $false }
+}
+
+function Invoke-Fix {   # $true = the cache was reset
+    Head 'Reset the Windows Update cache'
+    if (Test-RestartPending) { Say '  A restart is pending. Restart first, then run this again - nothing was changed.' 'Yellow'; return $false }
+    Stop-Process -Name SystemSettings -Force -ErrorAction SilentlyContinue
+    $names = 'UsoSvc', 'wuauserv', 'bits'
+    $cache = $false
+    try {
+        Stop-Service -Name $names -Force -ErrorAction SilentlyContinue
+        Stop-Process -Name MoUsoCoreWorker, UsoClient -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        $cache = Rename-WithStamp (Join-Path $env:SystemRoot 'SoftwareDistribution')
+        if (-not (Rename-WithStamp (Join-Path $env:ProgramData 'USOPrivate\UpdateStore'))) { Say '  UpdateStore is often locked by Windows. That is fine: the scan below normally clears the page anyway.' }
+    } finally {
+        foreach ($n in $names) { Start-Service -Name $n -ErrorAction SilentlyContinue }
+    }
+    foreach ($s in @(Get-Service -Name $names -ErrorAction SilentlyContinue)) { Say ("  {0,-10} {1}" -f $s.Name, $s.Status) }
+    Say '  Update history on the page can look empty afterwards; no update was uninstalled.'
+    Say '  Delete the renamed folders in a week or so, once patching looks normal.'
+    if (-not $cache) { Say '  The cache was NOT reset (folder in use). Restart the machine and run -Mode Fix again.' 'Yellow' }
+    return $cache
+}
+
+# ---------------------------------------------------------------------------------------------------------------- run
+Say "Windows Update page check / repair $Version - $env:COMPUTERNAME - $(Get-Date -Format 'yyyy-MM-dd HH:mm') - mode $Mode" 'Cyan'
+$code = 0
+if ($Mode -eq 'Check') { Invoke-Check }
+elseif (-not (Test-Elevated)) { Say 'Run this as administrator - nothing was changed.' 'Red'; $code = 1 }
+elseif ($Mode -eq 'Refresh') { if (-not (Start-PageScan)) { $code = 2 } }
+else {
+    if (Invoke-Fix) { if (-not (Start-PageScan)) { $code = 2 } } else { $code = 1 }
+    if ($code -eq 0) { Say '  If the page still shows the old list: restart, then run -Mode Refresh.' }
+}
+Save-Report
+exit $code
+'@
+
 #endregion
 
 #region -------------------------------------------------------------- Main
@@ -29466,8 +29705,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCD5z6JF5tTqfKRC
-# zPKR4FVAmJVfQfDTgI5EEq+A7AXLN6CCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBoG5X3+6azVH7A
+# iH61Z8IhZvyApS44h1c6rute69ZumaCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -29604,33 +29843,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCAbcwHyZaf91MX3av1o4OcNg16FuqUeXzmi0WgSybBzxDANBgkqhkiG9w0BAQEF
-# AASCAgAbCFSnNp+Td6y+ts0DxvbsGt8XCMq+Jj2iPBPYHadixrf+ZA2jMYQTGx1C
-# zTSBs4YPvKrbDcP3ZyrWNp0IYbZ5yI7h2KmdH5vqJaoi/2ePMUqyx8lsPql3LfL2
-# obeKq/+OopDG/CRAhXnhBeBRdNER7Xv0IlkPdP/GRW6yA5Ip9qgQzh59E2NE9Ahq
-# xWMdRrUEa4pJuuf0jiXF4lxLjeGqKqqQ6zNEMg1Mm3WsZs9wATQ0rO+Avkk47qo4
-# ycnZQ2P5FM9/xqeBtedlLTCnKh3s4c8iydhh6IxZ4lrVn6EXIflWA6PlG7XsN/Sj
-# kuYwbFoEZVbzqwsSMSIE/4RVjap3qovmHzN799qmLJhSJ6/Jm2K90PkmcE65fzbd
-# ODra9CodNrDMT/ZC2zBsb3e9n6d8vHGUmrF8TYEAHV2qorNtEV9c0nJSiSJMHSk9
-# aeKf87tTwfpmzkwGk3Q/cPCZF/HXGaoLDscDolX6n3Eoz16rphoB6ZD0Yhduq8AJ
-# FtCYwv8K2ZnZS+wwIfh9+5RurDkPoB+eV57Jqfad3n+DVu1ebD1nS3e/huqxZBDR
-# RHMPgBcK7EvHNPoFVRu13/jP49prjqz44ljeu6BXqlMGul6EeomQoyCKUOMVsvmQ
-# yMA+4nClwcE+GNluF2qdNDQmB+TvuO8AuujgFgfdqipDhOyai6GCAyYwggMiBgkq
+# BCAZKgCZrZwtX5AU9/feBfWCABJKZ3GdPtmnwoPrGi46czANBgkqhkiG9w0BAQEF
+# AASCAgBWQs06T18iqWwCucMwv/gX3u/NFGA3U2AfNnUMnMu2eSNxXWNKSgJAENn6
+# xdnvmTdrK6BQWTpxzxln1TCs6wBlOIQAXxIzYTLumw4N0XJLDfkSPGODd6zxdpCK
+# 9OowkqWRiTus/SSga4uBoqRsCutdk4opueHE7LvXIIyuR1a6N493/uyMF6AbKOqs
+# 5owrWEpwVCCEHee6NAzzxFaFcyWa6KZMHXIuVvNMjH6bjzc96m6deVXvOzdAjW9o
+# pEMrz1pdLT+XFK8+9KQvAkjvHfnqr1ZlgXiAmY1KaT3dzZBEi8rJThrppHL84DmF
+# eHcLoBdxtNKCwcUihpR5U1D9P6b5wsQ7d5zw6WIn2WeD4ep7KjUuAnu1yVbsZbeT
+# iARcR1Zl3I/rkI35A12BSVj+MXPrZVpaRzQVQFW8QIflu1Ps05ijfqeT82Gl3dwF
+# 5MrxuQNR0/DBmR4zzuDeAUOF4pmmHgWqSviO4fHm/GjtLI4MvLrHBWU4ZjBK4Wmf
+# hYxUvXiykceg63cNYuoyTX4LMt3dl2OfRkLUomUlBbbnbz9YKwQHRwiWd/+J2xBg
+# TzK+81AnVRleiH1EEXUkkWhGXPmhdU2EmgkXR4Sm4aLvlxezQhnegbw3YEsoIBgC
+# PtxcWNoA1i9jcKOTleqK+4NWzSgftDdcMR1TY7ZK2Ooe4m6EjKGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMjMxNzAyMTVaMC8GCSqGSIb3DQEJBDEiBCAk/ETM
-# FLSSvQuZ19cai71zNXLFPHIrAQZJTuoCCmhx/zANBgkqhkiG9w0BAQEFAASCAgBF
-# MgafcZ8C//1ZbqjeLVwOTTaV/qTz8zaLDFagItPig9ARpNDZ3+VGTiN9Q9l83gvg
-# 3DkVk9JZahAuFpvzpVxXSf2dLm9q4mfb1vs0ESSNeP7AIf0Nrv2QQlgHhnBZfxu2
-# sBXFp/BUjoasmfIJYVZZULINQqM2KDZa6ezRE4DXR1NQDkWPW09DQlu8uQf2hhz3
-# fkRuL4nuSmZ7biqLXwUMT81EJTeofW+8KxSFzZRcyXRVkmqxVCC6P4a/jymydWd/
-# u4RneqmiErVaOebTC6+HiR5WjSt/iWEDkafzW+PIAFK75FF7hxNdgL04W0lcFP3J
-# hf5VNdI3I7wkHAdrc6ypTR39aWMlnZJEx7TPhdQ/JXzAqnbXpB6wQTVCvEGkV5Jn
-# N+iaCkk4uR447ZJ1ZVhqEjpcr3W8dVMKW/Ul3MYO3KiUzibTS3YNPmut0Y0FgAZo
-# FDI3tO+jVqcWu72gfvXv+55uMcyO8dxtbYbb3+n5D2MQJ2XxYtZETyw5meg3DEdq
-# 1C2M8KGDwYInmP0l9Iq11D0uBm+NDDGASDvq+Tb71PhJCBuXl0GgaNcoV+Ho183g
-# 2IoI9X3dKd063Etb+bLBSdRyLpk6Gca88f0iM0+JymlPVGs0LgzpUsYq3DvN82bi
-# 2Emds6qQJiDQkOK5TfmQDLVWq5JweX72VUrpV88uDg==
+# CSqGSIb3DQEJBTEPFw0yNjEyMzExNjAyMTFaMC8GCSqGSIb3DQEJBDEiBCB1C0fr
+# gLzh99TS3OcfZsB8KN+4P3LcgsS25E8a5F5y7DANBgkqhkiG9w0BAQEFAASCAgBA
+# M1SVxpBR1Bwjfmhx1X0hx12Yu7UPcR2lgJHj8W/SVfjfs5l2XUSUGqF+dqYNhvh8
+# aiWqC2tJlW86gAFezBZBwXNRwa65yhq9MWW6nCJWRS0OU/hIS7JKpuaHupcQ+8v2
+# JYkX9BthyWkbx3jnko0uPQDQps8l2NUWZjyc2LOwI31JO0qbxZXmH4IInYxiQ2sl
+# m5UT/KO9IPt9zFvY+T3NFuEVxxq9mIsvYAtVi4xaQPPavsH2ICwjrEjyNcr5Fzhy
+# InymJJkGCykyibXcpF7T3lT3Gg/yPvelaKvugbWYMTe/YrmqVTky+IadJ820XqRY
+# Q7lBT7Ud/wuWfC43hfkHsrMoZIvZU7P6FcJ++Q9o2e0/mqJJOdVWmuyTY7MlVZy+
+# ZqByn+joHUlfvY7jzY/NgZ/iDAu79eB9Y0YXkAlodZwFmjxpWS7uzC9LPgOOTJHy
+# UVZRCd12DKxVU3jrOU4P32As168tA7GTncBFDUZ/qn3ugHNB96PkQ+kJWnoawIrK
+# ddfWr6Hk1ZDdgS5OKfkmmGk1AO/HiqiloElta++PGCqbz9c+Ffu39q/CqSnKx8J+
+# fcicOZxJKpmKIRYPUQjLovrP57a3+zzQl1tb7QgECDyxG30wVYuIEirDNyri3rCW
+# NdJl545f2wsp1IoWQUF3vWd84adrjf6pk/h0SVFm1A==
 # SIG # End signature block
