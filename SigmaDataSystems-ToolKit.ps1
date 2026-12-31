@@ -29702,12 +29702,12 @@ $Script:Payloads['Get-SDSISyslogSummary'] = @'
 
 .NOTES
     Script : Get-SDSISyslogSummary.ps1
-    Version: 2026.12.31.5
+    Version: 2026.12.31.6
     Author : Sigma Data Systems Inc.
     Status : new - read-only
 #>
 [CmdletBinding()] param([int]$Hours = 24, [string]$LogDir = '', [string]$Filter = 'SyslogCatchAll*.txt', [int]$Top = 25)
-$ScriptVersion = '2026.12.31.5'
+$ScriptVersion = '2026.12.31.6'
 $now = Get-Date; $since = $now.AddHours(-[math]::Max(1, $Hours))
 
 # ---- where the logs are
@@ -29726,7 +29726,7 @@ $files = @(foreach ($d in @($dirs | Select-Object -Unique)) { if (Test-Path -Lit
 $logDirFound = if ($files.Count) { Split-Path $files[-1].FullName } elseif ($LogDir) { $LogDir } else { '' }
 
 # ---- patterns
-$rxStorage = '(?i)\b(disk|drive|hdd|ssd|nvme|s\.?m\.?a\.?r\.?t\b|raid|degraded|rebuild(ing)?|bad sector|reallocated|storage (error|failure|full|warning)|volume (crash|degraded|fail)|i/o error)'
+$rxStorage = '(?i)\b(disks?|drives?|hdds?|ssds?|nvme\d*|s\.?m\.?a\.?r\.?t|raid\d*|degraded|rebuild(ing)?|bad sectors?|reallocated|storage (error|failure|full|warning)|volume (crash(ed)?|degraded|fail\w*)|i/o error)\b'   # whole words: 'DRIVER' is not a drive
 $rxDevice = '(?i)(disconnected|lost contact|went offline|is offline|\boffline\b|restarted|rebooted|\breboot|power (loss|lost|outage|failure|cycle)|adopted|adoption|upgraded|firmware upgrade|isolated|heartbeat missed|beacon lost|ap disabled|radio (reset|hang|stuck|down)|target assert|fw crash|watchdog|kernel panic|oops)'
 $rxPort = '(?i)(\bport\b.{0,40}\b(up|down)\b|link (is )?(up|down)|\bpoe\b.{0,20}(fault|overload|error|fail|budget|denied|disabled|exceed)|power over ethernet|power budget|overload|loop (detected|protection)|\bstp\b|spanning.tree|topology change|storm control|blocking state)'
 $rxVpn = '(?i)(ipsec|\bike\b|isakmp|phase ?[12]|\besp\b|ssl.?vpn|vpn tunnel|tunnel (up|down)|negotiat)'
@@ -29779,6 +29779,7 @@ foreach ($f in $files) {
             if ($boot) { $text = 'device booted (kernel clock < 5 min) - it restarted or lost power'; $grp0 = 'device' } else { $grp0 = '' }
             $probe = "$cefName $text"
             if ($probe -match $rxNoise -and $sev -gt 3) { continue }
+            if ($probe -match '(?i)hostapd|\bSTA ([0-9a-f]{2}:){5}[0-9a-f]{2}') { continue }   # Wi-Fi client chatter from the APs (any level) - never a device or disk problem
             $grp = if ($grp0) { $grp0 } elseif ($probe -match $rxStorage) { 'storage' } elseif ($probe -match $rxVpn) { $(if ($sev -le 4 -or $probe -match '(?i)\b(down|fail|error)') { 'vpn' } else { '' }) } elseif ($probe -match $rxDevice) { 'device' } elseif ($probe -match $rxPort) { 'port' } elseif ($sev -le 3) { 'severe' } else { '' }
             if (-not $grp) { continue }
             $count[$grp]++
@@ -29899,8 +29900,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDsTHAukW3w72NQ
-# L3Q+iaGbCk6ZeWX3b6oveyLmsoGT5qCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCANTZw/RdnzljQY
+# few5fGhmywuPAAWfL72NjsufX13V5KCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -30037,33 +30038,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCCNu+jRBg+0HZYt/6wAiNgJPWlvtcz/PWx9mMZ0DmBATDANBgkqhkiG9w0BAQEF
-# AASCAgAQ5UTYkm77wVx6S0finhejBnjCl+VwaT4p/2lwo7ioVc4gK05zbFTnjuAG
-# tDYj2DjkTecVkLfFY6hPiAYkRtmkc20P2q0QUvOGig83yBKBMDWXZRSBag8NPF56
-# gTMW/fYTSPUU+PItYfi0ICRghd8L7+WtzEbAYmOgVTBh33VHrHiXREw2hzLY4ZEl
-# BED0dBLtUVUVaFhLq75ImzvSG6VcvKgK2+W6xJf3PBqfOvzvii0zqtMLtVuHvE0I
-# p68SWU4TrY5Zve4tsGF3eDLF/IC3Jlo1CBqcaN7PK4wFvlFteZYH4c/FTS1ltqoY
-# ppfxvHNB3AN9mLiMXZ9zuSSu/lGagr9YzvhkPLrX4On52Y0WWZ8rJ1jBjNivbAp0
-# oYnVvMn89LWjhJS2rMJE14IAgUFBIqu7ZJV8KSSXqfamsFuHxjpfBWN2qXwxSVC5
-# HZm80R/unVPGkHTJOT2I71tmCKmF0ATOt6Xbd0G9vKqVonOqzhlNI18upjARA9Dl
-# tx6vwHeJkSl+jGi6QhgKDYQvn09d/+EPKenSeoFl4jvdkQhLBrX56aY4Q+5dCgDD
-# 9WSmK0qRXyMnGYMcG6CTVYySvMs+wM9BurMIkQ2O+KUR89jhYXeRDX2Iw2tr3q8g
-# mthirtvp1wIjCAJdn7wpy7YqujtFBRE4jr71mx5zgw4B2ynMtaGCAyYwggMiBgkq
+# BCDuFM2R9p9b3sMlRk4Bja+Txrk7vUzsFNXxKO78FbcAkzANBgkqhkiG9w0BAQEF
+# AASCAgAzmf/Zl1f9aWb/qq3d5kBBoW4T62YpEUn/ld4WETh84IGFK3nFTvk+LsBn
+# bK8QfAyrHS3DnXYZNSF32K5yNw670EGwkJUmbQ6oUxIpFm5X/4DrD903OBy3+UuN
+# 6m2DeNQIDI7EF6RZPKXuAZDdYR8onxE21yYRHzwpNY0qJR4OM36uSxnbLfVWDWof
+# 8f3KulTDFCmsVzjFHZLMfNDWh/KihDs44gh2PHkphaNrXhpkGLZqcevI2w8Y4jE0
+# M10qqUFt7JUHawdAibypCbvIgU9Z1/M0xvloC/NPrSn3neLSuRMzwPqGgQGeo/mu
+# FBwTssM7FPkaJmDEXPm1slpQXrN6SVLVaG7fc06O6MoXBb3ncfKvLmf+GLBnTFsO
+# Z88pyAOxmoGhHx1QKM/xXas6/aGVsZoolpT3HqYzKc41vAjAcoQt+5ke8t4LjMxJ
+# UR67tpDnk2tVSm1xRtegtBz9v3eElma0M79Ntg3HdWwgOHHDssFao4jo5ixQbp/T
+# cwIaN3HPfF6/dwrGBsCUdIetA0W7mR/KAhaQp1RQyTa8bgLsD/+6vSbNHCcMpOSz
+# JSWDKTIpYU85RJZJHpZOeQd5+jYMjYt0E94rB1WyEsGeLO5uEqAsHUIxb6l+FyRB
+# r5sWBU2AAIWBhf8IlUJ7sBWqjks66EGu35EqkHSzU6Npq1hUOKGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMzExNzAyMTNaMC8GCSqGSIb3DQEJBDEiBCAZ+7A8
-# 4ooxxLReE905EF8ZbjLJcF0wIhrsHqkkbXhQ8DANBgkqhkiG9w0BAQEFAASCAgAk
-# nr1cw10O6FkZoHWMIXaY1+jG5SCZVAuJqtJl8WtZ7P+CgG5uBR33jbFnQuvuzNIk
-# 4d9UUtCAKVa9Jm07z048LcXsrNbigoTjOadKjfuUMUFKah0e3dQdC49URG2t8dm7
-# HmC5uwYQ3nCizTtv484LDwT8cpKp9+Ro+fzDjLapLHliyJ2ejHrSI7xfEQnb6xj5
-# 85TVqJmjIRzZdpf6MaAnHj2R4ucf5uaxYLhcirZK9pOvCUHDVrzyoJxFCmouZ5wT
-# 9KqtUc91MGAyjxuNxi8eNfv98ws/dm000Sviwr9DbRkBMu6dmOiM+5ZRV8iHmcfh
-# znv9uIdCv15fcoR9v1O9XLunf7i0V7LlL1OBg7bxCqjXZpWdMqB6i/P/OoO/XA22
-# 9aCJjjz3k2laIzC7ffCU6VEkFtHSMXjnbM4aSj5cX+7YLwW3B14IqoqGRKMGZS9D
-# hTdcN//RaApdFgilCe/Z/EMbQ+0RYf2NAgOGMAruDPUvrLQxd2FVMjzQ9quucwt0
-# kEDa2G3A7WyUT8FXm/NvQSCo/5oC+BSOg9/CDR6iXzp0SwA07eONllslkl43+tLi
-# f4cMXQbHUsX9XCyi12PZsenF8lm6GchdoGVEfPw+ShLorADbMjabmiM1IgzAkO37
-# Z2wheYTjCOPHdwRaEmGHAxDuJnlHdTUgqE9U3tw+5A==
+# CSqGSIb3DQEJBTEPFw0yNjEyMzExNzMyMjFaMC8GCSqGSIb3DQEJBDEiBCCAGzqx
+# 0PjM5J+rCn2eRCEd3/T+V/l9BSX4fz84rCVP1jANBgkqhkiG9w0BAQEFAASCAgBF
+# L/W3VUxBG6uGNqekTBAxi1w3oUWR1LbEbGWb2rtElAP006Z7dWYrHGm4m6xSTNUJ
+# rjkTzGlBk+4rBiQ/ZriLb4H1TsG8qDPO9B5U4727BR8mxNx9d3RyWDDjSDmZQo7d
+# ytpNJfTdEFlo1vuFzZ5wqdNZ2Gco5l1HJBb9ua99lNi4ZuHLVggq3aWvCvagOrlo
+# tTwN2vzh/XhlQhDW5OCcZcdYkJOnhsXxL0V8/PtuDx0LVHm2agTT9PHM8ZQSI5WS
+# +DhF27ewmhkHctrzPXZh7mFtgI9WRU9cl+8C8woC0rEvznpNY0GXYPjR7qbdkvSf
+# Fh4XXOgMFx8ju/beIIbjSeu5O9kr8sdNOPM4ccr8rzb0Ht1ktm4/1c8ox9cOygfE
+# 8sCv6dC9PbtelwfLX2/YV8WlniSayoVHPzhcXJwA+mOmcda2gkXZE13dvYZe6hDv
+# uSUKHjFfhDf3JNf0GWiiEpgnrNUj3pxunpMvzfGzOOhb/d5v+v2wkjX5SMRt6iAa
+# FOwycg6xPMCEVwsbq0HH7ScFiUxl+xdL6pLtHc6Ptj/7S6E6rU6GHVyv6C4diJpo
+# J06WkKdbIcWAme0Kj8PAGw3/NKAkzsNCiCaO4lBZimEx9m5Gcq0/YejUCyvS04iA
+# ZbpkEqnvaPefPsNEThETBV9o1v1hN+ncw9Ctspo+Cg==
 # SIG # End signature block
