@@ -45,6 +45,8 @@
     v2.0.9 - Install SentinelOne agent (Install-SentinelOne): skips devices that already have it or run another
              antivirus, checks the installer's SentinelOne signature (and SHA-256 for a download), installs silently
              with the site token (never logged), confirms the agent service is running, never reboots.
+    2026-12-31 - Syslog server summary (Get-SDSISyslogSummary): reads Kiwi / plain-text syslog files on this machine,
+             reports device drops / reboots, port / PoE / loop, disk / SMART / RAID and severe messages. Read-only.
     2026-12-22 - 2.0.12: SYSVOL repair finds a missing SYSVOL scripts folder (no NETLOGON) and adds RepairNetlogon + AuthSyncSingle (only DC, 4012).
     2026-12-21 - SYSVOL / NETLOGON / DFSR repair (Invoke-SDSISysvolRepair): diagnose every DC + guided fixes;
              M365 IR: Sigma mailbox compromise check (Invoke-SDSIM365CompromiseCheck), read-only.
@@ -553,6 +555,16 @@ function Invoke-SysvolRepair {
     if ($m -match '^(?i)NonAuthSync$') { $p.Source = "$(Read-Default 'Healthy DC to copy from (blank = the one Diagnose picks)' '')" }
     if ($m -match '^(?i)RemoveStaleMember$') { $p.Member = "$(Read-Default 'Stale SYSVOL member name (from the Diagnose report)' '')"; if (-not $p.Member) { return } }
     Invoke-Tool 'Invoke-SDSISysvolRepair' $p | Out-Null
+}
+
+function Invoke-SyslogSummary {
+    Write-Title 'Syslog server summary (Kiwi / plain-text syslog files on this machine) - read-only'
+    Write-Host '  Run ON the syslog server. Reads the log files written in the last N hours and lists device drops / reboots,'
+    Write-Host '  port / PoE / loop events, disk / SMART / RAID / storage problems and other severe messages, per sender.'
+    Write-Host '  Firewall traffic logs, admin sign-ins and Wi-Fi roaming are skipped. Nothing is changed.' -ForegroundColor DarkGray
+    $p = [ordered]@{ Hours = [int]"$(Read-Default 'Hours to look back' '24')" }
+    $d = "$(Read-Default 'Log folder (blank = find Kiwi automatically)' '')"; if ($d) { $p.LogDir = $d; $p.Filter = "$(Read-Default 'File name filter' 'SyslogCatchAll*.txt')" }
+    Invoke-Tool 'Get-SDSISyslogSummary' $p | Out-Null
 }
 
 function Invoke-StaleDcCleanup {
@@ -4360,6 +4372,7 @@ $Script:Menu = @(
     @{ Test='safe'; Text = 'What is my public IP? (IPv4/IPv6, ISP, location, proxy check)';               Action = { Invoke-PublicIP } }
     @{ Test='net';  Text = 'Internet speed test (built-in Cloudflare test or Ookla Speedtest CLI)';       Action = { Invoke-SpeedTest } }
     @{ Test='safe'; Text = 'Ping / port reachability test (optional live monitor)';                         Action = { Invoke-ReachabilityTest } }
+    @{ Test='safe'; Text = 'Syslog server summary (Kiwi) - device drops, PoE/ports, disk/SMART/RAID';   Action = { Invoke-SyslogSummary } }
     @{               Text = 'Internet drop monitor (PingInfo) - log drops, LAN vs gateway vs WAN/ISP diagnosis'; Action = { Invoke-InternetDropMonitor } }
     @{               Text = 'Hosted web app / API reachability monitor (live or 72 h background task; per-IP DNS, egress WAN)'; Action = { Invoke-WebAppReachability } }
     @{ Test='slow'; Text = 'Advanced network diagnostics (DNS per server, loss, MTU, tracert, proxy, Wi-Fi)'; Action = { Invoke-NetworkDeepDive } }
@@ -29642,6 +29655,189 @@ else {
 Save-Report
 exit $code
 '@
+# ======================= Get-SDSISyslogSummary.ps1 =======================
+$Script:Payloads['Get-SDSISyslogSummary'] = @'
+<#
+.SYNOPSIS
+    Read-only summary of a local syslog server's log files (Kiwi Syslog Server / Kiwi NG, or any plain-text syslog files):
+    device drops and reboots, port / PoE / loop events, disk / SMART / RAID / storage problems, and severe messages.
+
+.DESCRIPTION
+    Reads the syslog files written in the last -Hours hours (default 24) on THIS machine - by default Kiwi's daily
+    "SyslogCatchAll-yyyy-MM-dd.txt" files, found automatically in the usual Kiwi folders, or the folder given with -LogDir.
+    Lines are read one at a time (files can be hundreds of MB), so memory use stays small.
+
+    Understands:
+      - Kiwi "ISO yyyy-mm-dd (Tab delimited)" lines: date, time, facility.level, host, message (also date+time in one column)
+      - UniFi CEF messages (UniFi Network / Protect "SIEM Server" export): CEF:0|Ubiquiti|...|name|severity|UNIFIcategory=... msg=...
+      - FortiGate key=value messages: traffic logs (type="traffic") are skipped; event logs are checked like any other line
+
+    Each line that matches one of these groups is counted (per host and per group) and the newest ones are kept:
+      storage  - disk, drive, HDD/SSD, SMART, RAID, degraded / rebuilding volume, bad sectors, storage errors
+      device   - device disconnected / offline / lost contact / restarted / rebooted / power loss / adopted / upgraded
+      port     - port or link up/down, PoE fault / overload, loop, STP / topology change, storm control
+      severe   - any other message at Emergency / Alert / Critical / Error level (Kiwi level or CEF severity 8-10)
+    Admin sign-ins, client Wi-Fi roaming and plain traffic are left out.
+
+    Changes nothing on the machine or the syslog server. Universal - no client values. Run as LocalSystem / elevated
+    (Kiwi's log folder is usually under Program Files).
+
+    First line of output (N-central keeps only ~500 characters) - read by the Sigma NOC:
+      SYSLOGT,{json}   or   SYSLOGZ,<gzip base64>
+    The rest of the output is a readable report for a technician.
+
+.PARAMETER Hours
+    How far back to look (default 24).
+.PARAMETER LogDir
+    Folder with the syslog files. Default: found automatically (Kiwi / Kiwi NG install folders).
+.PARAMETER Filter
+    File name filter (default SyslogCatchAll*.txt). Use *.txt or *.log for other syslog servers.
+.PARAMETER Top
+    How many of the newest matching events to list in the readable report (default 25).
+
+.EXAMPLE
+    .\Get-SDSISyslogSummary.ps1
+.EXAMPLE
+    .\Get-SDSISyslogSummary.ps1 -Hours 48 -LogDir 'D:\Syslog\Logs' -Filter '*.txt'
+
+.NOTES
+    Script : Get-SDSISyslogSummary.ps1
+    Version: 2026.12.31.4
+    Author : Sigma Data Systems Inc.
+    Status : new - read-only
+#>
+[CmdletBinding()] param([int]$Hours = 24, [string]$LogDir = '', [string]$Filter = 'SyslogCatchAll*.txt', [int]$Top = 25)
+$ScriptVersion = '2026.12.31.4'
+$now = Get-Date; $since = $now.AddHours(-[math]::Max(1, $Hours))
+
+# ---- where the logs are
+$dirs = @()
+if ($LogDir) { $dirs = @($LogDir) } else {
+    $dirs = @('C:\ProgramData\SolarWinds\KiwiSyslogService\logs\Logs', 'C:\Program Files (x86)\Syslogd\Logs', 'C:\Program Files\Syslogd\Logs', 'C:\Program Files (x86)\SolarWinds\Kiwi Syslog Server NG\Logs',
+        'C:\Program Files\SolarWinds\Kiwi Syslog Server NG\Logs', 'C:\ProgramData\SolarWinds\Kiwi Syslog Server NG\Logs', 'C:\ProgramData\Syslogd\Logs')
+    foreach ($base in 'C:\Program Files (x86)', 'C:\Program Files', 'C:\ProgramData') {   # other install folders: any ...\Logs holding SyslogCatchAll files, two levels down
+        foreach ($d in @(Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)syslog|kiwi|solarwinds' })) {
+            $dirs += (Join-Path $d.FullName 'Logs'); foreach ($d2 in @(Get-ChildItem -LiteralPath $d.FullName -Directory -ErrorAction SilentlyContinue)) { $dirs += (Join-Path $d2.FullName 'Logs') }
+        }
+    }
+}
+$files = @(foreach ($d in @($dirs | Select-Object -Unique)) { if (Test-Path -LiteralPath $d) { Get-ChildItem -LiteralPath $d -Filter $Filter -File -ErrorAction SilentlyContinue } }) |
+    Where-Object { $_.LastWriteTime -ge $since } | Sort-Object FullName -Unique | Sort-Object LastWriteTime
+$logDirFound = if ($files.Count) { Split-Path $files[-1].FullName } elseif ($LogDir) { $LogDir } else { '' }
+
+# ---- patterns
+$rxStorage = '(?i)\b(disk|drive|hdd|ssd|nvme|s\.?m\.?a\.?r\.?t\b|raid|degraded|rebuild(ing)?|bad sector|reallocated|storage (error|failure|full|warning)|volume (crash|degraded|fail)|i/o error)'
+$rxDevice = '(?i)(disconnected|lost contact|went offline|is offline|\boffline\b|restarted|rebooted|\breboot|power (loss|lost|outage|failure|cycle)|adopted|adoption|upgraded|firmware upgrade|isolated|heartbeat missed|beacon lost|ap disabled|radio (reset|hang|stuck|down)|target assert|fw crash|watchdog|kernel panic|oops)'
+$rxPort = '(?i)(\bport\b.{0,40}\b(up|down)\b|link (is )?(up|down)|\bpoe\b.{0,20}(fault|overload|error|fail|budget|denied|disabled|exceed)|power over ethernet|power budget|overload|loop (detected|protection)|\bstp\b|spanning.tree|topology change|storm control|blocking state)'
+$rxVpn = '(?i)(ipsec|\bike\b|isakmp|phase ?[12]|\besp\b|ssl.?vpn|vpn tunnel|tunnel (up|down)|negotiat)'
+$rxNoise = '(?i)(accessed unifi|logged in|log(ged)? out|sign(ed)?.?in|roam(ed|ing)|client (connected|disconnected)|wifi client|guest (authorized|connected))'
+$sevWord = @{ emerg = 0; emergency = 0; alert = 1; crit = 2; critical = 2; err = 3; error = 3; warn = 4; warning = 4; notice = 5; info = 6; debug = 7 }
+
+$count = @{ storage = 0; device = 0; port = 0; vpn = 0; severe = 0 }; $perHost = @{}; $lines = 0; $skipped = 0; $kept = New-Object System.Collections.Generic.List[object]
+$first = $null; $last = $null
+
+foreach ($f in $files) {
+    $sr = $null
+    try {
+        $fs = New-Object IO.FileStream($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)   # Kiwi keeps today's file open
+        $sr = New-Object IO.StreamReader($fs)
+        while ($null -ne ($ln = $sr.ReadLine())) {
+            $lines++
+            if (-not $ln) { continue }
+            if ($ln.IndexOf('type="traffic"', [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $ln.IndexOf('type=traffic ', [StringComparison]::OrdinalIgnoreCase) -ge 0) { $skipped++; continue }   # firewall traffic logs: fast skip (most of the file)
+            $c = $ln -split "`t", 5
+            # Kiwi ISO tab format: date <TAB> time <TAB> facility.level <TAB> host <TAB> message  (or date+time in one column)
+            $when = $null; $lvl = ''; $hst = ''; $msg = $ln
+            if ($c.Count -ge 5 -and $c[0] -match '^\d{4}-\d{2}-\d{2}$' -and $c[1] -match '^\d{1,2}:\d{2}') {
+                try { $when = [datetime]::ParseExact("$($c[0]) $(($c[1] -split '\.')[0])", 'yyyy-MM-dd H:mm:ss', $null) } catch { }; $lvl = $c[2]; $hst = $c[3]; $msg = $c[4]
+            } elseif ($c.Count -ge 4 -and $c[0] -match '^\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}') {
+                try { $when = [datetime]::Parse(($c[0] -split '\.')[0]) } catch { }; $lvl = $c[1]; $hst = $c[2]; $msg = ($c[3..($c.Count - 1)] -join ' ')
+            }
+            if ($when -and $when -lt $since) { continue }
+            $hst = ($hst -replace ':\d+$', '').Trim()
+            # severity: Kiwi "Facility.Level" or a CEF severity number
+            $sev = 6; $lw = (($lvl -split '\.')[-1]).Trim().ToLower(); if ($sevWord.ContainsKey($lw)) { $sev = $sevWord[$lw] }
+            $text = $msg; $cefName = ''; $cat = ''
+            if ($msg -match 'CEF:\d+\|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)\|(\d+)\|(.*)$') {
+                $cefName = $Matches[5]; $cs = [int]$Matches[6]; $ext = $Matches[7]
+                $sev = if ($cs -ge 8) { 2 } elseif ($cs -ge 6) { 3 } elseif ($cs -ge 4) { 4 } else { 6 }   # UniFi sends every CEF line as Kernel.Emergency - trust the CEF severity instead
+                if ($ext -match '(?:^|\s)UNIFIcategory=(\S+)') { $cat = $Matches[1] }
+                if ($cat -match '(?i)^client' -or $ext -match '(?:^|\s)UNIFIcategory=Client') { continue }   # Wi-Fi client joins / roams / leaves - never a device problem
+                $m2 = [regex]::Match($ext, '(?:^|\s)msg=(.*?)(?=\s+\w+=|$)'); $text = if ($m2.Success) { $m2.Groups[1].Value.Trim().Trim('"') } else { $cefName }   # Protect quotes msg="..."
+                if ($ext -match '(?:^|\s)eventType=(\S+)') { $cefName = "$cefName $($Matches[1])" }
+                if ($ext -match '(?:^|\s)UNIFIhost=(.+?)(?=\s+\w+=|$)') { $hst = "$hst ($($Matches[1]))" }
+            }
+            elseif ($msg -match 'devname="?([^" ]+)' ) { $dn = $Matches[1]; $t0 = ''   # FortiGate key=value: its own message + tunnel / remote IP / user
+                if ($msg -match '\blogdesc="([^"]*)"') { $t0 = $Matches[1] } elseif ($msg -match '\bmsg="([^"]*)"') { $t0 = $Matches[1] }
+                $xt = @(foreach ($kk in 'vpntunnel', 'remip', 'user', 'status', 'reason') { if ($msg -match ('\b' + $kk + '="?([^"]+?)"?(\s+\w+=|$)')) { $vv = $Matches[1].Trim(); if ($vv -and $vv -ne 'N/A' -and $vv -ne '0') { "$kk=$vv" } } })
+                if ($t0) { $text = "$dn`: $t0$(if ($xt.Count) { ' (' + ($xt -join ', ') + ')' })" } }
+            # UniFi device's own syslog: "<mac>,<model>-<fw>: <proc>: [uptime.sec] text" - drop the prefix and the kernel clock
+            # (so repeats collapse); a kernel clock under 5 minutes means the device just booted
+            $boot = $false
+            if ($text -match '^(?:[^\s,]*\s)?[0-9a-f]{12},([^:]+):\s*(.*)$') { $text = $Matches[2] }
+            if ($text -match '^(\S+:\s*)?\[\s*(\d+)\.\d+\]\s*(.*)$') { $up = [int64]$Matches[2]; $text = "$($Matches[1])$($Matches[3])".Trim(); if ($up -lt 300) { $boot = $true } }
+            if ($boot) { $text = 'device booted (kernel clock < 5 min) - it restarted or lost power'; $grp0 = 'device' } else { $grp0 = '' }
+            $probe = "$cefName $text"
+            if ($probe -match $rxNoise -and $sev -gt 3) { continue }
+            $grp = if ($grp0) { $grp0 } elseif ($probe -match $rxStorage) { 'storage' } elseif ($probe -match $rxVpn) { $(if ($sev -le 4 -or $probe -match '(?i)\b(down|fail|error)') { 'vpn' } else { '' }) } elseif ($probe -match $rxDevice) { 'device' } elseif ($probe -match $rxPort) { 'port' } elseif ($sev -le 3) { 'severe' } else { '' }
+            if (-not $grp) { continue }
+            $count[$grp]++
+            if (-not $perHost[$hst]) { $perHost[$hst] = @{ storage = 0; device = 0; port = 0; vpn = 0; severe = 0 } }; $perHost[$hst][$grp]++
+            if (-not $when) { $when = $f.LastWriteTime }
+            if (-not $first -or $when -lt $first) { $first = $when }; if (-not $last -or $when -gt $last) { $last = $when }
+            $t = ($text -replace '\s+', ' ').Trim(); if ($t.Length -gt 200) { $t = $t.Substring(0, 200) + '...' }
+            $kept.Add([pscustomobject]@{ When = $when; Host = $hst; Group = $grp; Sev = $sev; Cat = $cat; Text = $t })
+            if ($kept.Count -gt 2000) { $kept.RemoveRange(0, 1000) }   # keep the newest only
+        }
+    } catch { Write-Verbose "$($f.FullName): $($_.Exception.Message)" } finally { if ($sr) { $sr.Close() } }
+}
+
+$events = @($kept | Sort-Object When -Descending)
+# repeats collapsed: one row per sender + group + message, newest time, first time and count
+$uniq = @(foreach ($g in @($events | Group-Object { "$($_.Host)|$($_.Group)|$($_.Text)" })) { $e0 = $g.Group[0]; [pscustomobject]@{ When = $e0.When; First = $g.Group[-1].When; Host = $e0.Host; Group = $e0.Group; Sev = $e0.Sev; Cat = $e0.Cat; Text = $e0.Text; N = $g.Count } })
+$uniq = @($uniq | Sort-Object When -Descending)
+$sevName = @('Emergency', 'Alert', 'Critical', 'Error', 'Warning', 'Notice', 'Info', 'Debug')
+$order = @{ storage = 0; device = 1; port = 2; severe = 3; vpn = 4 }
+
+# ---- first line for N-central / the Sigma NOC: counts + per-host counts + the newest few events (most serious group first)
+function JS($v) { '"' + ("$v" -replace '\\', '\\' -replace '"', '\"' -replace "[\r\n\t]", ' ') + '"' }
+function Pack([int]$nh, [int]$nt, [int]$ml) {
+    $hj = @(foreach ($k in @($perHost.Keys | Sort-Object { -($perHost[$_].storage * 1000 + $perHost[$_].device * 100 + $perHost[$_].port * 10 + $perHost[$_].severe + $perHost[$_].vpn) } | Select-Object -First $nh)) {
+        $p = $perHost[$k]; $k1 = ($k -split ' ')[0]; '{"h":' + (JS $k1) + ',"s":' + $p.storage + ',"d":' + $p.device + ',"p":' + $p.port + ',"n":' + $p.vpn + ',"x":' + $p.severe + '}' }) -join ','
+    $tj = @(foreach ($e in @($uniq | Sort-Object { $order[$_.Group] }, { - $_.When.Ticks } | Select-Object -First $nt)) {
+        '{"t":' + (JS $e.When.ToString('MM-ddTHH:mm')) + ',"g":' + (JS $e.Group.Substring(0, 1)) + ',"h":' + (JS (($e.Host -split ' ')[0] -replace '^\d+\.\d+\.', '')) + ',"c":' + $e.N + ',"m":' + (JS $(if ($e.Text.Length -gt $ml) { $e.Text.Substring(0, $ml) } else { $e.Text })) + '}' }) -join ','
+    $jj = '{"v":1,"sv":' + (JS $ScriptVersion) + ',"a":' + (JS ($now.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm'))) + ',"h":' + (JS $env:COMPUTERNAME) + ',"hrs":' + $Hours +
+         ',"lines":' + $lines + ',"s":' + $count.storage + ',"d":' + $count.device + ',"p":' + $count.port + ',"n":' + $count.vpn + ',"x":' + $count.severe + ',"hosts":[' + $hj + '],"top":[' + $tj + ']}'
+    $l = "SYSLOGT,$jj"
+    if ($l.Length -gt 490) { $ms = New-Object IO.MemoryStream; $gz = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionMode]::Compress); $by = [Text.Encoding]::UTF8.GetBytes($jj); $gz.Write($by, 0, $by.Length); $gz.Close(); $l = 'SYSLOGZ,' + [Convert]::ToBase64String($ms.ToArray()) }
+    $l
+}
+# N-central keeps only ~500 characters of output: shrink the event list / host list until the first line fits
+$line = $null
+foreach ($try in @(@(6, 6, 80), @(6, 5, 70), @(5, 4, 60), @(4, 3, 60), @(4, 2, 50), @(3, 1, 50), @(3, 0, 0), @(1, 0, 0), @(0, 0, 0))) { $line = Pack $try[0] $try[1] $try[2]; if ($line.Length -le 495) { break } }
+$line
+
+# ---- readable report
+''
+"Syslog summary $ScriptVersion on $env:COMPUTERNAME - last $Hours h (since $($since.ToString('g')))"
+if (-not $files.Count) {
+    "No syslog files matching '$Filter' written in the last $Hours h were found$(if ($LogDir) { " in $LogDir" } else { ' in the usual Kiwi folders - pass -LogDir' })."
+    exit 0
+}
+"Read $($files.Count) file(s), $lines line(s) from $logDirFound ($skipped firewall traffic line(s) skipped)."
+"Found: $($count.storage) storage / disk, $($count.device) device drop / reboot, $($count.port) port / PoE / loop, $($count.vpn) VPN error, $($count.severe) other severe message(s)."
+if ($perHost.Count) {
+    ''
+    'By sender                                         storage  device  port    vpn  severe'
+    foreach ($k in @($perHost.Keys | Sort-Object)) { $p = $perHost[$k]; '{0,-50}{1,7}{2,8}{3,6}{4,7}{5,8}' -f $(if ($k.Length -gt 49) { $k.Substring(0, 49) } else { $k }), $p.storage, $p.device, $p.port, $p.vpn, $p.severe }
+}
+if ($uniq.Count) {
+    ''
+    "$([math]::Min($Top, $uniq.Count)) of $($uniq.Count) distinct event(s) - most serious groups first, repeats counted:"
+    foreach ($e in @($uniq | Sort-Object { $order[$_.Group] }, { - $_.When.Ticks } | Select-Object -First $Top)) { "  $($e.When.ToString('MM-dd HH:mm:ss'))  [$($e.Group)] $($sevName[[math]::Max(0, [math]::Min(7, $e.Sev))])  $($e.Host)$(if ($e.Cat) { " {$($e.Cat)}" })  $(if ($e.N -gt 1) { "x$($e.N) since $($e.First.ToString('MM-dd HH:mm'))  " })$($e.Text)" }
+} else { ''; 'Nothing to report - no storage, device, port or severe messages in this period.' }
+exit 0
+'@
 
 #endregion
 
@@ -29705,8 +29901,8 @@ try {
 # SIG # Begin signature block
 # MIIfmwYJKoZIhvcNAQcCoIIfjDCCH4gCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBoG5X3+6azVH7A
-# iH61Z8IhZvyApS44h1c6rute69ZumaCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC7YSrLuSF1UJZy
+# Xt/qLshxpqPASJOfk39LQ8gBntmz7aCCGLAwggVyMIIDWqADAgECAhAyh/1qfWXo
 # p0pwi2mBzP4RMA0GCSqGSIb3DQEBCwUAMFExIDAeBgNVBAoMF1NpZ21hIERhdGEg
 # U3lzdGVtcyBJbmMuMS0wKwYDVQQDDCRTaWdtYSBEYXRhIFN5c3RlbXMgSW5jLiBD
 # b2RlIFNpZ25pbmcwHhcNMjYxMTE5MTQzODIxWhcNMzExMTE5MTQ0ODIxWjBRMSAw
@@ -29843,33 +30039,33 @@ try {
 # ZGUgU2lnbmluZwIQMof9an1l6KdKcItpgcz+ETANBglghkgBZQMEAgEFAKCBhDAY
 # BgorBgEEAYI3AgEMMQowCKACgAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3
 # AgEEMBwGCisGAQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEi
-# BCAZKgCZrZwtX5AU9/feBfWCABJKZ3GdPtmnwoPrGi46czANBgkqhkiG9w0BAQEF
-# AASCAgBWQs06T18iqWwCucMwv/gX3u/NFGA3U2AfNnUMnMu2eSNxXWNKSgJAENn6
-# xdnvmTdrK6BQWTpxzxln1TCs6wBlOIQAXxIzYTLumw4N0XJLDfkSPGODd6zxdpCK
-# 9OowkqWRiTus/SSga4uBoqRsCutdk4opueHE7LvXIIyuR1a6N493/uyMF6AbKOqs
-# 5owrWEpwVCCEHee6NAzzxFaFcyWa6KZMHXIuVvNMjH6bjzc96m6deVXvOzdAjW9o
-# pEMrz1pdLT+XFK8+9KQvAkjvHfnqr1ZlgXiAmY1KaT3dzZBEi8rJThrppHL84DmF
-# eHcLoBdxtNKCwcUihpR5U1D9P6b5wsQ7d5zw6WIn2WeD4ep7KjUuAnu1yVbsZbeT
-# iARcR1Zl3I/rkI35A12BSVj+MXPrZVpaRzQVQFW8QIflu1Ps05ijfqeT82Gl3dwF
-# 5MrxuQNR0/DBmR4zzuDeAUOF4pmmHgWqSviO4fHm/GjtLI4MvLrHBWU4ZjBK4Wmf
-# hYxUvXiykceg63cNYuoyTX4LMt3dl2OfRkLUomUlBbbnbz9YKwQHRwiWd/+J2xBg
-# TzK+81AnVRleiH1EEXUkkWhGXPmhdU2EmgkXR4Sm4aLvlxezQhnegbw3YEsoIBgC
-# PtxcWNoA1i9jcKOTleqK+4NWzSgftDdcMR1TY7ZK2Ooe4m6EjKGCAyYwggMiBgkq
+# BCD+Ljb75I64175moanEupWR4RUJ8KfefUM6Sg2EVl+niTANBgkqhkiG9w0BAQEF
+# AASCAgBSi3/95TcGphAYCI91IjIIdQCzQ5cj3jr+14oQsMWJGi6hntj+eIvBgvtL
+# cOCe6RvZmSANzt3FJ2oFyI3UvXv/R4wnIQA63v1bUxlySZWR3KIzFKINpWwHDHwC
+# NR2IlcOFjktroMhtAqb40Sap6VuDGZeQLrrouVlc90bSr/Xkn/GoYhnxF1NimK5h
+# 1sPqoZALziBu0DoYyse+Unl+GiF1rPhUuvR+1Ghj3zMUKRXI0cJQgOkvRSGEMgLx
+# oZES4xl445SzZXlN2eKZ0QKPnIWuE/0vvaSvwuy6pmkSb1Sp045gj9+IBqGloWb0
+# +f9at9jwPr0JbsJ1mA2uCicM2/b1Dz5tq4+NYrvqaRjQ8v7LZU4iZe3OlRqqO4o3
+# dzDNID2k76YgEI+8PqBvqlPUaCEc0piss7Sg9mwrv3f9DlgcDJ9xPAw/ltBThbMy
+# PLj4X03+WW2naOFOv2AEm5DSPtpnAHfX4a8Aol3b46VRYUPWqub4lAGPRiVYibwS
+# /paWp/afMXgvPVRPyMtncPr6qT0GDRGKKsi7Rie+Fz0kDAYFU/ylzM/67LN3+ET1
+# FFtSP5/xGC3lb+bKtn5OPoVyeY0ysldrEIRyDHBa4W7Low+UaugoBgNX2oUqrLvs
+# nWvs2GU0Rloh6HMtm/W4/XkaTDnwVmJtha5hhO1HR02OAc45vaGCAyYwggMiBgkq
 # hkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5E
 # aWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1c3RlZCBHNCBUaW1l
 # U3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP3DNPfkVO28MPj/mS
 # GDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwG
-# CSqGSIb3DQEJBTEPFw0yNjEyMzExNjAyMTFaMC8GCSqGSIb3DQEJBDEiBCB1C0fr
-# gLzh99TS3OcfZsB8KN+4P3LcgsS25E8a5F5y7DANBgkqhkiG9w0BAQEFAASCAgBA
-# M1SVxpBR1Bwjfmhx1X0hx12Yu7UPcR2lgJHj8W/SVfjfs5l2XUSUGqF+dqYNhvh8
-# aiWqC2tJlW86gAFezBZBwXNRwa65yhq9MWW6nCJWRS0OU/hIS7JKpuaHupcQ+8v2
-# JYkX9BthyWkbx3jnko0uPQDQps8l2NUWZjyc2LOwI31JO0qbxZXmH4IInYxiQ2sl
-# m5UT/KO9IPt9zFvY+T3NFuEVxxq9mIsvYAtVi4xaQPPavsH2ICwjrEjyNcr5Fzhy
-# InymJJkGCykyibXcpF7T3lT3Gg/yPvelaKvugbWYMTe/YrmqVTky+IadJ820XqRY
-# Q7lBT7Ud/wuWfC43hfkHsrMoZIvZU7P6FcJ++Q9o2e0/mqJJOdVWmuyTY7MlVZy+
-# ZqByn+joHUlfvY7jzY/NgZ/iDAu79eB9Y0YXkAlodZwFmjxpWS7uzC9LPgOOTJHy
-# UVZRCd12DKxVU3jrOU4P32As168tA7GTncBFDUZ/qn3ugHNB96PkQ+kJWnoawIrK
-# ddfWr6Hk1ZDdgS5OKfkmmGk1AO/HiqiloElta++PGCqbz9c+Ffu39q/CqSnKx8J+
-# fcicOZxJKpmKIRYPUQjLovrP57a3+zzQl1tb7QgECDyxG30wVYuIEirDNyri3rCW
-# NdJl545f2wsp1IoWQUF3vWd84adrjf6pk/h0SVFm1A==
+# CSqGSIb3DQEJBTEPFw0yNjEyMzExNjMyMTFaMC8GCSqGSIb3DQEJBDEiBCDLPBTv
+# UodUZO7yadbTn/jmaFpJAJj/0myf2ja/D8ErvjANBgkqhkiG9w0BAQEFAASCAgB9
+# SXhe0MXsMjTde/1EUp4S31U5nxNA7XwDD6vfZKbfsWVaZuQT610ELoXYuAt4m86C
+# 1iVPsG/+JdAWPELkwqPUFInnrJHvJUQCA59GgxH24+W5IpuvdheAF6jV62ZGOsTw
+# 9CSepDEBiKTVHdognyv+IEObhZajzSjfMtmK1fGR+CEgz51QLZ4k+LmMEwnNVvuX
+# 6qD63vaKv1hsehJrIL/FFabBe6CWkkzTPmHEZO8GEy7+hInUIDeZi9NTHPVacWyi
+# p2/vTb2jeDMS/ZvezCcQQUCmaBB7PGCh4Ft7wgcj9U/TgsDW2FHTUCZV/FMxl1RF
+# bILIWa1/nXDZab2Iem+cYTFbplE+C/sVabRezrpE53r+6/Ikw4GYz5svkl8HVkFF
+# nhIax6q9cFgMQhXGQERxy90ZDL86Cw5Wzm+ulbjp06ITPjMgxM8yE6ujFnF+QIOl
+# D0pzvDYbU5nUG9u0oRqbflE/xdwKhPf/VlXoqQbFmElQ2A7oczPkf5Z/bziI3ylO
+# URzJpi4tmSnAck1h0wELFvoLgWCx9tJkYvsHIGBEb23DQUIvCVqIw5sFfzsF085x
+# ipeBgDc3JwXNZBXELaBpl8HK5P1O2HPb8iQaI5Zw7n6/9Ct4pWU+pZs8dYxPSUSO
+# I6fuSBpJkww61eWpaWu33YA44o4LxGizEaKdr3qZsg==
 # SIG # End signature block
